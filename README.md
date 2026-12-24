@@ -50,6 +50,8 @@ The short-term sleeve follows new buyback programmes on paper by default: the ev
 
 Set `APP_PASSWORD` to require a login, and `SECRET_KEY` so sessions survive restarts. On Railway the app refuses to serve pages until `APP_PASSWORD` is set.
 
+Set `API_TOKEN` (a long random string, for example from `openssl rand -hex 32`) to let a program, such as Claude in a cloud session, read the app without the login: every GET request with the header `Authorization: Bearer <API_TOKEN>` is served, and anything else with that header is refused, so the token can read but never change anything. Without `API_TOKEN` a token opens nothing. `/api/status` lists the downloads (each Lekepenger account's, Krypto's, pump.fun's) and every data source's last run, with its errors. To give a Claude session access, save the token as a network secret for the app's host when the session asks for it, never in the chat.
+
 The same advice is available from the command line:
 
 ```sh
@@ -319,7 +321,7 @@ The project needs two things: PostgreSQL and the web service, which also runs th
 
 1. In the project, choose **+ New → Database → PostgreSQL**.
 2. Add the web app: **+ New → GitHub Repo**, this repository.
-   - **Variables:** `DATABASE_URL` = `${{Postgres.DATABASE_URL}}` (a reference to the database's private URL), `APP_PASSWORD` = a password of your choice, and `SECRET_KEY` = a long random string (for example from `openssl rand -hex 32`).
+   - **Variables:** `DATABASE_URL` = `${{Postgres.DATABASE_URL}}` (a reference to the database's private URL), `APP_PASSWORD` = a password of your choice, `SECRET_KEY` = a long random string (for example from `openssl rand -hex 32`), and optionally `API_TOKEN` = another long random string, for reading the app from a program.
    - **Settings → Deploy:** set **Healthcheck Path** to `/health`. The start command comes from the `Dockerfile`.
    - **Settings → Networking:** choose **Generate Domain** to get the app's address.
 3. Under **Settings → Source**, pick the branch to deploy from.

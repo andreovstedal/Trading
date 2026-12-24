@@ -12,7 +12,7 @@ from nordic_signals.web import app as web
 @pytest.fixture
 def make_client(db_url, monkeypatch):
     def make(**env: str) -> TestClient:
-        for name in ("APP_PASSWORD", "RAILWAY_ENVIRONMENT_ID", "SECRET_KEY"):
+        for name in ("APP_PASSWORD", "RAILWAY_ENVIRONMENT_ID", "SECRET_KEY", "API_TOKEN"):
             monkeypatch.delenv(name, raising=False)
         monkeypatch.setenv("SCHEDULER", "off")  # no background collection in tests
         for name, value in env.items():
@@ -95,6 +95,27 @@ def test_errors_are_pages_in_norwegian(make_client):
         assert response.status_code == 405 and "Siden kan ikke åpnes slik" in response.text
         response = client.get("/recommendations/abc")
         assert response.status_code == 400 and "Ugyldig forespørsel" in response.text
+
+
+def test_a_program_with_the_api_token_can_read_but_not_change_anything(make_client):
+    reader = {"Authorization": "Bearer s3cret-token"}
+    with make_client(APP_PASSWORD="pw", API_TOKEN="s3cret-token") as client:
+        status = client.get("/api/status", headers=reader)
+        assert status.status_code == 200
+        body = status.json()
+        assert body["downloads"]["krypto"]["json"] == "/krypto/export.json"
+        assert {s["source"] for s in body["sources"]} >= {"nordnet", "mfn"}
+        assert client.get("/krypto/export.json", headers=reader).status_code == 200
+        assert client.get("/lekepenger", headers=reader).status_code == 200
+        wrong = client.get("/krypto/export.json", headers={"Authorization": "Bearer guess"})
+        assert wrong.status_code == 401
+        write = client.post("/recommendations", data={"account_value": "100000"}, headers=reader,
+                            follow_redirects=False)
+        assert write.status_code == 403
+        anonymous = client.get("/krypto/export.json", follow_redirects=False)
+        assert anonymous.status_code == 303 and anonymous.headers["location"].startswith("/login")
+    with make_client(APP_PASSWORD="pw") as client:  # no API_TOKEN set: a token opens nothing
+        assert client.get("/api/status", headers=reader, follow_redirects=False).status_code == 303
 
 
 def test_railway_refuses_to_serve_without_a_password(make_client):

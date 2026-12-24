@@ -1,7 +1,10 @@
 """The web app: account value in, suggested split out, with every recommendation logged.
 
 Single-user by design. Set APP_PASSWORD to require a login (mandatory on
-Railway) and SECRET_KEY to keep sessions valid across restarts.
+Railway) and SECRET_KEY to keep sessions valid across restarts. Set API_TOKEN
+to let a program (such as Claude) read the pages and downloads without the
+login: GET requests with "Authorization: Bearer <API_TOKEN>"; it can change
+nothing. /api/status lists the downloads and each data source's last run.
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
 from .. import crypto, jobs, pumpfun, scheduler, text
-from ..advisor import MODEL_VERSION, Policy, recommend
+from ..advisor import MODEL_VERSION, Policy, paper, recommend
 from ..advisor import evaluate as evaluation
 from ..advisor.scoring import PARAMS
 from ..http import PoliteClient
@@ -78,6 +81,7 @@ def create_app(db: str | None = None) -> FastAPI:
     store = Store(db)
     runner = Runner()
     password = os.environ.get("APP_PASSWORD")
+    api_token = os.environ.get("API_TOKEN")
     on_railway = bool(os.environ.get("RAILWAY_ENVIRONMENT_ID"))
 
     schedule = scheduler.Scheduler(store, busy=lambda: runner.current is not None) \
@@ -105,6 +109,13 @@ def create_app(db: str | None = None) -> FastAPI:
     async def require_login(request: Request, call_next):  # noqa: ANN001, ANN202
         path = request.url.path
         if path.startswith(OPEN_PATHS):
+            return await call_next(request)
+        given = _bearer(request)
+        if api_token and given is not None:  # a program reading with the API token, instead of a login
+            if not hmac.compare_digest(given.encode(), api_token.encode()):
+                return JSONResponse({"error": "invalid token"}, status_code=401)
+            if request.method not in ("GET", "HEAD"):
+                return JSONResponse({"error": "the API token can only read"}, status_code=403)
             return await call_next(request)
         if on_railway and not password:
             return templates.TemplateResponse(request, "error.html", {
@@ -134,6 +145,20 @@ def create_app(db: str | None = None) -> FastAPI:
     @app.get("/health")
     def health() -> JSONResponse:
         return JSONResponse({"ok": True})
+
+    @app.get("/api/status")
+    def api_status() -> Response:
+        """What a program reading with the API token needs first: the downloads and each source's last run."""
+        accounts = [{"account": v.name, "first_evening": v.first_evening,
+                     "json": f"/lekepenger/export.json?konto={v.name}", "csv": f"/lekepenger/export.csv?konto={v.name}"}
+                    for v in paper.VERSIONS if paper_page.find(v.name)]
+        body = {"now": queries.utcnow(), "model_version": MODEL_VERSION,
+                "downloads": {"lekepenger": accounts,
+                              "krypto": {"json": "/krypto/export.json", "csv": "/krypto/export.csv"},
+                              "pumpfun": {"analysis_json": "/pumpfun/export-analyse.json", "csv": "/pumpfun/export.csv",
+                                          "json": "/pumpfun/export.json (large: every launch)"}},
+                "sources": queries.source_status(store)}
+        return Response(exports.to_json(body), media_type="application/json")
 
     @app.get("/login", response_class=HTMLResponse)
     def login_form(request: Request, next: str = "/") -> Response:
@@ -394,6 +419,12 @@ def _return_path(request: Request) -> str:
     if referer.netloc == request.url.netloc and referer.path.startswith("/") and referer.path != "/login":
         return referer.path + (f"?{referer.query}" if referer.query else "")
     return "/"
+
+
+def _bearer(request: Request) -> str | None:
+    """The token in an "Authorization: Bearer ..." header, or None."""
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    return token.strip() if scheme.lower() == "bearer" and token.strip() else None
 
 
 def _safe_next(next: str) -> str:
