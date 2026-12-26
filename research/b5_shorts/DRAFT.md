@@ -1,6 +1,6 @@
 # B5 draft: shorts in crypto bear markets
 
-**A draft, not yet a pre-registration.** Nothing has been run. It becomes binding when it is moved into `research/PREREGISTRATION.md` and committed, before any backtest. Written 24 December 2026 from the research in `NOTES.md`.
+**Superseded:** the pre-registration is now the B5 section of `research/PREREGISTRATION.md`, committed on 26 December 2026 before any backtest, with the defaults below. This file keeps the draft and its open choices as they were. Written 24 December 2026 from the research in `NOTES.md`.
 
 ## The draft section
 
