@@ -9,3 +9,4 @@ dist/
 
 # Collected data (raw snapshots and parsed tables live here)
 data/
+!research/b5_shorts/data/
