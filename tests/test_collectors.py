@@ -110,6 +110,42 @@ def test_fi_short_reads_both_files(server, store):
     assert summary.tables["se_short_aggregate"].inserted == 2
 
 
+def test_fi_short_asks_again_when_a_file_answers_404(server, store):
+    answers = iter([404, 404, 200])
+
+    def flaky(request):
+        status = next(answers)
+        return httpx.Response(status, content=make_ods(FI_POSITION_ROWS) if status == 200 else b"Not Found")
+
+    server.add("GET", f"{FI_SHORT}/GetAktuellFile", flaky)
+    server.add("GET", f"{FI_SHORT}/GetBlankningsregisterAggregat",
+               httpx.Response(200, content=make_ods(FI_AGGREGATE_ROWS)))
+
+    summary = run("fi-short", server, store)
+
+    assert summary.tables["se_short_positions"].inserted == 2
+    assert summary.fetches == 2  # failed attempts are not recorded as fetches
+
+
+def test_fi_short_gives_up_after_eight_404s_and_does_not_retry_other_errors(server, store):
+    calls = []
+
+    def missing(request):
+        calls.append(request.url.path)
+        return httpx.Response(404, content=b"Not Found")
+
+    server.add("GET", f"{FI_SHORT}/GetAktuellFile", missing)
+    with pytest.raises(FetchError, match="404"):
+        run("fi-short", server, store)
+    assert len(calls) == 8
+
+    forbidden = []
+    server.add("GET", f"{FI_SHORT}/GetAktuellFile", lambda request: forbidden.append(1) or httpx.Response(403))
+    with pytest.raises(FetchError, match="403"):
+        run("fi-short", server, store)
+    assert len(forbidden) == 1
+
+
 def test_nordnet_pages_through_each_country(server, store):
     page = fixture_json("nordnet_stocklist.json")
     offsets = []

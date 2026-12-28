@@ -10,16 +10,23 @@ Three OpenDocument (.ods) downloads on www.fi.se (verified live 2026-10-02):
 
 The files only show the latest state and FI updates them around 15:30 on
 trading days, so collect once a day after that to build a history.
+
+From 25 December 2026 www.fi.se answered about half the requests for the
+current and aggregate files with HTTP 404 (seemingly one of its servers lacks
+them; the history file was unaffected), so a 404 is tried again up to
+``ATTEMPTS`` times in all, spaced by the client's wait for the host.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from ..http import FetchedResponse, FetchError
 from ..ods import read_rows
 from .base import Collector, RunSummary
 
 BASE = "https://www.fi.se/BlankningsRegister"
+ATTEMPTS = 8  # for a file that answers 404: at about one 404 in two, all eight fail about once in 250 runs
 
 # Header cells are bilingual, e.g. "Datum för positionen\n(Position date)";
 # match on the English label.
@@ -103,12 +110,22 @@ class FiShortCollector(Collector):
         # History first: a position in both files then ends up attributed to the current file, which is how the
         # stock page tells open positions (last seen in the latest current file) from closed ones.
         if history:
-            resp, fetch_id = self.fetch("GET", f"{BASE}/GetHistFile")
+            resp, fetch_id = self._download("GetHistFile")
             self.save("se_short_positions", parse_positions(read_rows(resp.body)), fetch_id)
 
-        resp, fetch_id = self.fetch("GET", f"{BASE}/GetAktuellFile")
+        resp, fetch_id = self._download("GetAktuellFile")
         self.save("se_short_positions", parse_positions(read_rows(resp.body)), fetch_id)
 
-        resp, fetch_id = self.fetch("GET", f"{BASE}/GetBlankningsregisterAggregat")
+        resp, fetch_id = self._download("GetBlankningsregisterAggregat")
         self.save("se_short_aggregate", parse_aggregate(read_rows(resp.body)), fetch_id)
         return self.summary
+
+    def _download(self, name: str) -> tuple[FetchedResponse, int]:
+        """One of FI's files, asking again while it answers 404 (see the module's docstring)."""
+        for attempt in range(1, ATTEMPTS + 1):
+            try:
+                return self.fetch("GET", f"{BASE}/{name}")
+            except FetchError as exc:
+                if exc.response is None or exc.response.status != 404 or attempt == ATTEMPTS:
+                    raise
+        raise AssertionError("unreachable")
