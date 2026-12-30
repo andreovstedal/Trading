@@ -136,18 +136,26 @@ def test_on_by_default_on_railway(env, expected):
 
 def test_the_pumpfun_job_runs_the_collector(server, store, monkeypatch):
     monkeypatch.delenv("SOLANA_RPC_URL", raising=False)
-    # One usable launch: an empty list is a failed discovery (tests/test_pumpfun.py). Found just now, it is not due
-    # for scoring yet, so the run asks nothing else.
+    monkeypatch.delenv("COINGECKO_API_KEY", raising=False)
+    # One usable launch, on GeckoTerminal's list of new pools and then on pump.fun: a list without one is a failed
+    # discovery (tests/test_pumpfun.py). Found just now, it is not due for scoring yet, so the run asks nothing else.
     launched = int(datetime.now(timezone.utc).timestamp() * 1000)
-    server.add("GET", "https://frontend-api-v3.pump.fun/coins", httpx.Response(200, json=[
-        {"mint": "m1", "name": "m1 coin", "symbol": "M1", "creator": "c1", "created_timestamp": launched}]))
+    wrapped_sol = "solana_So11111111111111111111111111111111111111112"
+    pools = {"1": [{"relationships": {"base_token": {"data": {"id": "solana_m1"}}, "dex": {"data": {"id": "pump-fun"}},
+                                      "quote_token": {"data": {"id": wrapped_sol}}}}],
+             "2": []}
+    server.add("GET", "https://api.geckoterminal.com/api/v2/networks/solana/new_pools",
+               lambda request: httpx.Response(200, json={"data": pools[request.url.params["page"]]}))
+    server.add("GET", "https://frontend-api-v3.pump.fun/coins-v3/m1", httpx.Response(200, json={
+        "mint": "m1", "name": "m1 coin", "symbol": "M1", "creator": "c1", "created_timestamp": launched}))
     monkeypatch.setattr(scheduler, "JOBS", [job for job in scheduler.JOBS if job.name == "pumpfun"])
 
     assert Scheduler(store, client_factory=server.client).run_due("pumpfun") == ["pumpfun"]
 
     (run,) = store.last_runs()
-    assert run["source"] == "pumpfun" and run["ok"] is True
-    assert [r.url.path for r in server.requests] == ["/coins"]
+    assert run["source"] == "pumpfun" and run["ok"] is True and run["summary"]["tables"]["pf_tokens"]["inserted"] == 1
+    assert [r.url.path for r in server.requests] == ["/api/v2/networks/solana/new_pools", "/coins-v3/m1",
+                                                     "/api/v2/networks/solana/new_pools"]
 
 
 def test_the_play_money_stocks_are_fetched_while_a_market_is_open(store, monkeypatch):

@@ -26,7 +26,10 @@ export default defineRailway(() => {
   //   SOLANA_RPC_URL (optional): a private Solana RPC node, for the pump.fun
   //   measurement's holder-concentration check;
   //   GITHUB_TOKEN and LOG_REPO (optional): push the small pump.fun log to the
-  //   branch LOG_BRANCH (default pumpfun-logg) every hour, see src/nordic_signals/logpush.py.
+  //   branch LOG_BRANCH (default pumpfun-logg) every hour, see src/nordic_signals/logpush.py;
+  //   API_TOKEN (optional): read-only access for a program, see the README;
+  //   COINGECKO_API_KEY (optional): a free CoinGecko Demo key for the pump.fun
+  //   measurement's list of new launches.
   // Generate a public domain under Settings -> Networking after the first deploy.
   const web = service("web", {
     source: github(REPO),
@@ -45,6 +48,8 @@ export default defineRailway(() => {
       GITHUB_TOKEN: preserve(),
       LOG_REPO: preserve(),
       LOG_BRANCH: preserve(),
+      API_TOKEN: preserve(),
+      COINGECKO_API_KEY: preserve(),
     },
   });
 

@@ -12,8 +12,8 @@ from nordic_signals.store import utcnow
 from nordic_signals.web import app as web
 from nordic_signals.web import queries
 
-COINS = "https://frontend-api-v3.pump.fun/coins"
-NOT_FOUND = "DiscoveryFailed: no new launches: GET https://frontend-api-v3.pump.fun/coins?offset=0 -> HTTP 404"
+NEW_POOLS = "https://api.geckoterminal.com/api/v2/networks/solana/new_pools"
+NOT_FOUND = f"DiscoveryFailed: no new launches: GET {NEW_POOLS}?page=1 -> HTTP 404"
 
 
 def logged(store, source, started, *, ok=True, error=None):
@@ -71,7 +71,8 @@ def test_the_data_page_and_api_status_show_the_failed_run_and_the_stale_source(s
 
 def test_a_failed_pumpfun_run_neither_blocks_the_lane_nor_runs_again_at_once(server, store, monkeypatch):
     monkeypatch.delenv("SOLANA_RPC_URL", raising=False)
-    server.add("GET", COINS, httpx.Response(404, json={"message": "Cannot GET /coins"}))
+    monkeypatch.delenv("COINGECKO_API_KEY", raising=False)
+    server.add("GET", NEW_POOLS, httpx.Response(404, json={"errors": [{"status": "404", "title": "Not Found"}]}))
     ran = []
 
     def stub(name):

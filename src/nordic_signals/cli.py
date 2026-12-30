@@ -141,7 +141,7 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sources.add_parser("pumpfun", help="pump.fun launches for the pump-and-dump measurement (no trading)")
     p.add_argument("--sample", type=int, default=50,
-                   help="new launches to score per run (default 50: every launch in pump.fun's list)")
+                   help="new launches to score per run (default 50: every new launch a run finds)")
 
     sources.add_parser("krypto", help="Firi order books and daily closes for the play-money crypto account")
 

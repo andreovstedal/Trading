@@ -66,3 +66,28 @@ def test_sends_identifying_user_agent():
 
     make_client(handler, sleeps=[]).get("https://example.no/")
     assert "nordic-signals" in seen["ua"]
+
+
+def test_retries_timeout_and_redirects_can_be_set_for_one_request():
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        if request.url.path == "/moved":
+            return httpx.Response(302, headers={"Location": "https://elsewhere.example/x"})
+        return httpx.Response(503, headers={"Retry-After": "0"})
+
+    sleeps: list[float] = []
+    client = make_client(handler, sleeps=sleeps, min_interval=0, timeout=60.0)
+
+    assert client.get("https://example.no/x", retries=0, timeout=7.0, allow_status=(503,)).status == 503
+    assert len(seen) == 1 and sleeps == [] and seen[0].extensions["timeout"]["read"] == 7.0
+    assert client.get("https://example.no/moved", follow_redirects=False).status == 302
+    assert [r.url.host for r in seen] == ["example.no", "example.no"]  # the redirect was not followed
+
+    seen.clear()  # the client's own settings are untouched
+    with pytest.raises(FetchError):
+        client.get("https://example.no/x")
+    assert len(seen) == 4 and seen[0].extensions["timeout"]["read"] == 60.0
+    client.get("https://example.no/moved", allow_status=(503,))
+    assert seen[-1].url.host == "elsewhere.example"

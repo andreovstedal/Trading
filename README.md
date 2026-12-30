@@ -160,10 +160,26 @@ An experiment on the **pump.fun** page (`/pumpfun`, reached from Krypto, whose p
 
 Every 5 minutes the web service's schedule (see [Scheduling](#scheduling)):
 
-1. **Discovers launches:** it reads pump.fun's list of the 50 newest tokens and stores all of them, so creators who launch token after token can be recognised. Every new one is scored (`collect pumpfun --sample N` limits that to a random sample). The list covers only part of each 5 minutes' launches, so a creator's other tokens are only partly seen.
-   - **If the list fails** (an HTTP error, no answer, an answer that is not JSON, or a list with no usable launch), the run still follows the open positions, records exits and takes the accounts' snapshot, and is then logged as failed with the reason, for example `DiscoveryFailed: no new launches: GET https://frontend-api-v3.pump.fun/coins?... -> HTTP 404`. An empty list counts as a failure, because pump.fun launches a token every few seconds. The next try is at the next 5-minute slot.
-   - The list has answered HTTP 404 since 2 December 2026, so no token has been scored since. Until then the runs were logged as successes with a warning, which is how the outage went unnoticed. No other source of new launches is wired in yet.
-   - pump.fun counts as stale when the newest launch it has found was created more than 6 hours ago (`pumpfun.STALE_AFTER`): its runs can succeed with nothing new. The page then says that discovery has stopped, and it says when the main account can no longer buy.
+1. **Discovers launches:** it reads GeckoTerminal's list of the newest Solana pools (`api.geckoterminal.com/api/v2/networks/solana/new_pools`, pages 1 and 2, 15 seconds apart, no key needed). About three in four new pools are pump.fun launches. The ones on pump.fun's bonding curve (`pump-fun`) quoted in SOL are taken, by token address only, and each one not seen before is looked up on pump.fun (`frontend-api-v3.pump.fun/coins-v3/{mint}`, half a second apart) for its creator, launch time, market values, links and whether it is a Mayhem launch; page 1's launches are looked up before page 2 is read. Every launch whose lookup answered is stored, so creators who launch token after token can be recognised, and every new one is scored (`collect pumpfun --sample N` limits that to a random sample).
+   - **Fewer launches than before.** Two pages hold about 27 new launches a run (14–31 in a test of 12 runs), out of some 125–150 launched in 5 minutes. pump.fun's own list gave up to 50, about 36 a run on average. So a creator's other tokens are seen less often than before, and the "serial" warning sign fires less often. GeckoTerminal lists a launch about 1–2 minutes after it was created, later than the old list did (within about 1.5 minutes), and it misses a few percent of launches, apparently at random, because it adds some pools to its list late.
+   - **Compare figures from before and after the switch with care.** Besides the coverage:
+     - A launch is scored at its age when found plus 10 minutes, so at about 11.5–13 minutes instead of a median of 10.9 (`features.age_min`, or `discovered_at` − `created_at`). `peak_before`, pump.fun's all-time high when the launch is found, covers a longer start too, which makes "dumped" likelier.
+     - Only pools on pump.fun's bonding curve quoted in SOL are taken. That is a new rule: the old list had no such filter, and the launches it carried that were quoted in another token (about one pump.fun pool in ten now) were stored but never priced, so they ended as "Mangler kursdata" (`missing`). The missing share is therefore not comparable across the switch. Old rows keep pump.fun's `launch.program`, to check whether the old list also carried other launchpads' coins.
+     - A launch is stored only if pump.fun's lookup of it answered, a step the old list didn't have. Each run's counts (launches listed, new, found, failed lookups by reason, skipped) are in `runs.summary.discovery`, which `/api/status` shows for the latest run, and failed lookups give a warning on the Data page.
+     - At least a fifth of the launches GeckoTerminal lists are pump.fun's Mayhem launches. They start at the standard launch value, but their price can then fall far below it, which a standard bonding curve's cannot, so the launch-price floor that version 3's rules lean on doesn't hold for them. From the switch on, their mode is stored (`launch.mayhem`, and `mayhem` in the analysis export). Their share in the old data is unknown, because it was never recorded.
+     - For tokens created within 24 hours after a gap in discovery (the switch itself, or a stretch of failed runs), "serial" undercounts, because the creator's launches in the gap were never seen. Gaps show in `created_at`; flag or leave out those tokens.
+     - The analysis export's funnel splits by `discovery`: `old_list` for launches created before 3 December 2026, `new_pools` after. The page's version-3 results pool both.
+   - **The switch.** pump.fun's list answered HTTP 404 from 2 December 2026, when pump.fun removed it, so no launch was found until GeckoTerminal's list found one. Until 30 December 2026 the runs were logged as successes with a warning, which is how the outage went unnoticed; since then a failed discovery fails the run. Launches found since have `discovered_via` (`"geckoterminal"`, or `"coingecko"` with a key) and `discovery_pages` (the pages read that run) among their launch fields in the full JSON export, and `discovered_via` in the analysis export. The earliest of them marks the end of the gap, which lasts as long as pump.fun's lookup refuses Railway (see below).
+   - **A CoinGecko key (optional).** GeckoTerminal's keyless limit is about 5 calls a minute, shared by everyone on the same IP address, Railway's included, and CoinGecko says keyless use is not meant for scheduled polling. With a free CoinGecko Demo key in the Railway variable `COINGECKO_API_KEY`, the same list comes from CoinGecko's API (`api.coingecko.com/api/v3/onchain/networks/solana/new_pools`, key in the `x-cg-demo-api-key` header), one page a run: 12 runs an hour is 8,928 calls in a 31-day month, within the Demo plan's 10,000. That gives about 14 launches a run, half as many as without a key, so "serial" fires less often still; whether to set it while version 3 is being measured is the owner's call. Put the key only in the Railway variable, never in the chat or the code; it is never written to a message, a log or the database. A key that isn't plain letters, digits, `-` and `_` (a stray line break from pasting, say) is not sent, and a refused key (HTTP 401 or 403) fails discovery, naming the variable; the keyless list is never used in its place.
+   - **If discovery fails,** the run still follows the open positions, records exits and takes the accounts' snapshot, and is then logged as failed with the reason, for example `DiscoveryFailed: no new launches: GET https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1 -> HTTP 404`. It fails when:
+     - page 1 gives an HTTP error, no answer, or an answer that is not JSON or holds no list of pools;
+     - page 1 holds no pump.fun launch quoted in SOL, which means the API or its format has changed, because pump.fun launches a token every few seconds;
+     - the CoinGecko key is refused or not sent;
+     - pump.fun's lookup fails for the first 3 new launches in a row, which means pump.fun has locked it. The rest are not tried, and the reason names pump.fun's answer, such as `HTTP 403`. If all 3 were refused (HTTP 401 or 403), pump.fun has turned this client away, and a client turned away should not knock every 5 minutes: discovery asks again only an hour after the last try (`LOCK_PAUSE`), and the runs in between fail with "discovery is paused until …", making no request. The run's summary keeps the record (`discovery.locked`: since when, the last try, and its answers) until a lookup is answered again. Other failures (timeouts, 5xx: pump.fun may be down) are tried again at the next run; or
+     - anything else goes wrong in discovery, such as an answer of a shape nobody foresaw.
+   - **Rate limits are skipped runs, not failures.** An HTTP 429 from GeckoTerminal on page 1 skips that run's discovery with a warning on the Data page, because the shared limit says nothing about whether the source works. Page 2 failing, a 429 from pump.fun, and, once one lookup was answered, 3 lookups failing in a row or 3 unanswered in all (each of these stops the lookups and the paging for that run), and lookups failing for only some launches (which are skipped) also give a warning. Nothing in discovery is retried or redirected within a run, and each request has a short timeout (20 seconds for a page, 10 for a lookup), so a slow source holds up the jobs that share its lane for well under a minute; the next try is the next 5-minute slot (after pump.fun has refused the lookup, an hour later; see above). A run takes about half a minute longer than with the old list: page 2 comes 15 seconds after page 1, and each lookup half a second after the last.
+   - pump.fun counts as stale when the newest launch it has found was created more than 6 hours ago (`pumpfun.STALE_AFTER`): its runs can succeed with nothing new, and rate limits that last show up this way. The page then says that discovery has stopped, and it says when the main account can no longer buy.
+   - **pump.fun's lookup may be refused.** It is unofficial and undocumented. On 30 December 2026 it answered 20 of 20 lookups at about 01:25 UTC; from 04:27 UTC it answered every lookup with HTTP 403, "Client not allowed", most of them served from Cloudflare's cache (refusals made for earlier requests to the same address, by whichever client). Whether it refuses Railway too is not known: after a deploy, check the first runs on the Data page, where `HTTP 403` in the reason means it does. Until pump.fun lets it through, every run fails, and pump.fun and GeckoTerminal are asked once an hour; without pump.fun's record there is no creator, so no launch could be scored as fully checked. Nothing is done to get around the refusal.
 2. **Scores each token** about 10 minutes after launch, on warning signs from rug-pull research:
    - the creator has launched other tokens in the last day
    - the creator's wallet is less than a day old, or behaves like a bot
@@ -222,12 +238,13 @@ To look for patterns as the data grows:
   - `/pumpfun/export-analyse.json`, the small one, made to send on, about 1 MB a day. It has every measured token without pump.fun's launch fields, the counts of all the other tokens, the three fake accounts' trades and the main account's value.
     - It also has the price paths of the current version's tokens that passed, as seconds after scoring and price, for the last 7 days. While a fake account holds a token, its price is fetched every minute and stored when it changed. That's enough to try other exit rules on, for a few hundred kB a day.
   - `/pumpfun/export.csv`: one row per token, for Excel with Norwegian settings.
-  - `/pumpfun/export.json`: the same, plus every fake trade, the account value over time and the price paths. About 30 MB a day, because it lists every launch, including the ones never followed.
+  - `/pumpfun/export.json`: the same, plus every fake trade, the account value over time and the price paths. About 15 MB a day, because it lists every launch, including the ones never followed.
 
   Price paths are kept for 7 days (`pf_prices`). The 1-, 6- and 24-hour prices in `pf_tokens` are kept for good. With about 98 % of launches ending as pump-and-dumps, the filter has to catch well over 99 % of them before what passes is mostly honest.
 
 Sources:
-- pump.fun's unofficial list API (`frontend-api-v3.pump.fun`), for the newest launches
+- GeckoTerminal's documented API (`api.geckoterminal.com`, or CoinGecko's `api.coingecko.com` with a key), for the newest launches. The page credits it beside the launch figures, as its terms require: "Nye lanseringer finnes via GeckoTerminal. Powered by Coingecko API.", with links. Only each launch's token address is taken from it.
+- pump.fun's unofficial API (`frontend-api-v3.pump.fun/coins-v3/{mint}`), for each new launch's record: creator, launch time, market values, social links
 - DexScreener's documented token API, for prices and trades
 - Solana JSON-RPC, for the creator wallet's history and the largest holders. The public node refuses the holders call, so set `SOLANA_RPC_URL` to a private node (for example a free Helius key) to measure concentration.
 
@@ -256,7 +273,7 @@ The screen is versioned, and only the current version's results and fake portfol
   - The rest had −15 % and −16 %, with 1 % collapsed.
   - The rest still lost money, so only `pf3`'s own results, on tokens it hasn't seen, show whether the rule is worth anything.
 
-Scoring every launch stores about 14,000 tokens a day, roughly 20 MB. Code: `src/nordic_signals/pumpfun.py` (screen and results) and `src/nordic_signals/collectors/pumpfun.py` (collection).
+Scoring every launch stores about 8,000 tokens a day without a CoinGecko key and about 4,000 with one, roughly 10 MB and 5 MB (pump.fun's old list gave up to 14,000 a day, roughly 20 MB). Code: `src/nordic_signals/pumpfun.py` (screen and results) and `src/nordic_signals/collectors/pumpfun.py` (collection).
 
 ## Collecting data
 
@@ -300,7 +317,7 @@ The web service runs the collection itself, in two background threads (`src/nord
 
 | Job | Equivalent command | When (UTC) |
 |---|---|---|
-| pump.fun | `nordic-signals collect pumpfun` | every 5 minutes, around the clock. A run whose discovery failed is logged as failed and tried again at the next slot; the pump.fun quotes and krypto jobs still run. |
+| pump.fun | `nordic-signals collect pumpfun` | every 5 minutes, around the clock. A run whose discovery failed is logged as failed and tried again at the next slot, except after pump.fun has refused its lookup: then it is asked again only an hour later, and the runs in between fail without asking (see [pump.fun measurement](#pumpfun-measurement)). The pump.fun quotes and krypto jobs still run. |
 | pump.fun quotes | none; `PumpFunCollector.quote` | every minute, around the clock: the open fake-money positions' prices, for the live page. Not logged in `runs`. |
 | pump.fun log | none; `logpush.push` | every hour, once `GITHUB_TOKEN` and `LOG_REPO` are set: the small log to the `pumpfun-logg` branch |
 | krypto | `nordic-signals collect krypto` | every 15 minutes, around the clock: Firi's order books, and each coin's daily close once the day is over (midnight UTC) |
@@ -324,7 +341,7 @@ The scheduler is on by default on Railway and off elsewhere. Set `SCHEDULER=off`
 
 ## Deploying on Railway
 
-The project needs two things: PostgreSQL and the web service, which also runs the data collection (see [Scheduling](#scheduling)). Railway builds the web service from the `Dockerfile` automatically. The Nordic data is small, under 1 GB a year. The pump.fun measurement adds about 20 MB a day while it runs.
+The project needs two things: PostgreSQL and the web service, which also runs the data collection (see [Scheduling](#scheduling)). Railway builds the web service from the `Dockerfile` automatically. The Nordic data is small, under 1 GB a year. The pump.fun measurement adds about 10 MB a day while it runs.
 
 ### In the dashboard
 
@@ -336,7 +353,7 @@ The project needs two things: PostgreSQL and the web service, which also runs th
 3. Under **Settings → Source**, pick the branch to deploy from.
 4. Open the app, sign in, and press **Hent historikk** on the **Data** page once. It loads the history the model needs (a year of prices, insider trades, announcements and short positions) in one to two hours; the app stays usable meanwhile. After that, the schedule keeps the data current. If the load is cut short, the nightly prices fetch the missing year share by share (see [Scheduling](#scheduling)); `/api/coverage` shows how many eligible stocks have enough history for the volatility.
 
-Optional variables on the web service: `SOLANA_RPC_URL`, a private Solana RPC node (for example with a free Helius key), for the pump.fun measurement's holder concentration; and `SCHEDULER=off` to stop the automatic collection. Cron services from an earlier setup can be deleted, or left: the schedule skips what they have already done.
+Optional variables on the web service: `SOLANA_RPC_URL`, a private Solana RPC node (for example with a free Helius key), for the pump.fun measurement's holder concentration; `COINGECKO_API_KEY`, a free CoinGecko Demo key, for the pump.fun measurement's list of new launches (see [pump.fun measurement](#pumpfun-measurement); set it only here, never in the chat or the code); and `SCHEDULER=off` to stop the automatic collection. Cron services from an earlier setup can be deleted, or left: the schedule skips what they have already done.
 
 Without `DATABASE_URL`, a command on Railway stops with an error rather than writing to a throwaway SQLite file. If you deploy with `railway up` instead of GitHub, pull the latest commit first so the `Dockerfile` is included.
 
@@ -371,10 +388,11 @@ This is for personal, non-commercial use, and the collectors poll slowly and ide
 - **Finansinspektionen:** data may be reused with attribution.
 - **Personal data:** the insider and short registers contain names, so keep the database private.
 - **Sharing:** if the app's advice is ever shared with other people, it likely becomes licensable investment advice. See the report's allocation section.
-- **pump.fun and DexScreener:**
-  - pump.fun's list API is unofficial and rate-limits bursts, so the job reads it once per run.
+- **pump.fun, GeckoTerminal and DexScreener:**
+  - GeckoTerminal's keyless API is limited to about 5 calls a minute per IP address, and CoinGecko says it is not meant for scheduled polling in production; a free Demo key (`COINGECKO_API_KEY`) is the intended way. The job makes at most 2 calls a run, 15 seconds apart, never retries them, and takes only each launch's token address. CoinGecko's terms require the credit "Powered by Coingecko" where its data is shown, and the pump.fun page shows it.
+  - pump.fun's API is unofficial. Its terms allow automated access only where pump.fun expressly permits it, and it has permitted none for this API, which was as true of the old list. The job looks up only each run's new launches, at most two a second, with its own User-Agent, and stops for the run on a 429, after 3 failures in a row, or once the lookup is clearly locked. After a refusal (HTTP 401 or 403 to the first 3 lookups of a run) it asks again only an hour later.
   - DexScreener's API is documented, with a limit of 300 requests a minute; the job stays well under it.
-  - These responses (pump.fun, DexScreener and Solana RPC) are not stored in the raw layer; at this frequency they would add gigabytes a year.
+  - These responses (pump.fun, GeckoTerminal, DexScreener and Solana RPC) are not stored in the raw layer; at this frequency they would add gigabytes a year.
 - **Firi:** the public market-data API needs no key. Its order books are read every 15 minutes and kept only as best bid and ask, not in the raw layer.
 
 ## Tests

@@ -31,9 +31,11 @@
       <span class="dot" aria-hidden="true"></span><span class="state">{{ "Live" if fresh else "Ikke live" }}</span>
       <span class="age">{% if updated %}· oppdatert {{ updated | ago }}{% else %}· ingen data ennå{% endif %}</span>
     </p>
-    {% if discovery_stale %}<p class="hint" id="pf-discovery-stale"><strong>Ingen nye lanseringer funnet siden
-      {{ newest_launch | when }}.</strong> Innsamlingen av nye tokens har stoppet, så målingen står stille; se
-      <a href="/data">Data</a>.</p>{% endif %}
+    {% if discovery_stale %}<p class="hint" id="pf-discovery-stale">{% if newest_launch -%}
+      <strong>Ingen nye lanseringer funnet siden {{ newest_launch | when }}.</strong> Innsamlingen av nye tokens har
+      stoppet, så målingen står stille{% else -%}
+      <strong>Ingen lanseringer funnet ennå.</strong> Målingen står stille til innsamlingen av nye tokens finner
+      noe{% endif %}; se <a href="/data">Data</a>.</p>{% endif %}
     {% if stuck %}<p class="hint" id="pf-stuck"><strong>Hovedkontoen kan ikke kjøpe flere tokens:</strong> den har
       {{ p.cash | num(3) }}&nbsp;SOL, mindre enn innsatsen på {{ p.stake | num(1) }}&nbsp;SOL, og ingen åpne posisjoner.
       pump.fun-delen av <a href="/krypto">kryptokontoen</a> er derfor bare SOL nå.</p>{% endif %}
@@ -222,8 +224,8 @@
 <h2 class="section-title"><span aria-hidden="true">🔬</span> Måling av filteret <span class="chip">versjon {{ r.screen_version | replace("pf", "") }}</span></h2>
 <p class="small muted">Bare tokens med ekte penger i seg måles: handel de siste 5 minuttene før vurderingen og en
   markedsverdi minst 10&nbsp;% over pump.funs startverdi (rundt 1,5&nbsp;SOL kjøpt netto). Et token som fortsatt står
-  på startprisen, kan ikke falle, og handelen i det er som regel roboter som kjøper og selger tilbake. Hver ny
-  lansering vurderes.</p>
+  på startprisen, kan ikke falle (bortsett fra pump.funs Mayhem-lanseringer), og handelen i det er som regel roboter
+  som kjøper og selger tilbake. Hver ny lansering vurderes.</p>
 <p class="small muted">Fra versjon 3 stopper filteret også tokens som allerede har doblet kursen siden lanseringen
   (rundt 12&nbsp;SOL kjøpt netto). I versjon 2 falt de med rundt 70&nbsp;% på 6 timer (median), mot rundt 15&nbsp;%
   for resten. Resten tapte også, så det er resultatene til versjon 3 som viser om regelen holder.</p>
@@ -238,6 +240,14 @@
   <div class="tile"><div class="label">Mangler kursdata</div><div class="value mono">{{ (r.status.missing or 0) | num }}</div>
     <div class="sub">ikke funnet hos DexScreener</div></div>
 </div>
+<p class="small muted" id="pf-sources">Nye lanseringer finnes via <a href="https://www.geckoterminal.com" target="_blank"
+    rel="noopener">GeckoTerminal</a>. Powered by <a href="https://www.coingecko.com/en/api/" target="_blank"
+    rel="noopener">Coingecko API</a>. Opplysningene om hver lansering hentes fra pump.fun, og kursene fra
+  DexScreener.</p>
+<p class="small muted">pump.fun stengte listen målingen brukte 2. desember 2026. Nye lanseringer finnes nå via
+  GeckoTerminal, men hver av dem må også slås opp hos pump.fun, og ingen ble funnet før det oppslaget svarte, så tallene
+  har et hull fra 2. desember til den første lanseringen funnet via GeckoTerminal. GeckoTerminal gir færre nye
+  lanseringer per kjøring enn den gamle listen ga.</p>
 
 <div class="card">
   <h2>Resultat per horisont</h2>
@@ -364,7 +374,7 @@
     <a class="button secondary" href="/pumpfun/export.json">Alt (stor JSON)</a></p>
   <p class="small muted">Den lille filen er laget for å sendes videre. Den har alle tokens som ble målt, tellingen av
     resten og alle de tre fiktive kontoene, rundt 1&nbsp;MB per døgn. De store filene har også hver lansering som aldri
-    ble fulgt, rundt 30&nbsp;MB per døgn. CSV-filen åpnes rett i Excel med norske innstillinger, med kursene som
+    ble fulgt, rundt 15&nbsp;MB per døgn. CSV-filen åpnes rett i Excel med norske innstillinger, med kursene som
     markedsverdi i SOL. Den store JSON-filen har i tillegg kursforløpene fra de siste {{ price_days }} dagene.</p>
 </div>
 

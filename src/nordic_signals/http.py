@@ -30,6 +30,11 @@ DEFAULT_HOST_INTERVALS = {
     "query1.finance.yahoo.com": 4.0,
     "query2.finance.yahoo.com": 4.0,
     "api.dexscreener.com": 0.3,  # documented limit: 300 requests a minute
+    # The pump.fun measurement's discovery. GeckoTerminal's keyless limit is about 5 calls a minute, shared by
+    # everyone on the same IP address; CoinGecko's API (with a Demo key) serves the same list.
+    "api.geckoterminal.com": 15.0,
+    "api.coingecko.com": 15.0,
+    "frontend-api-v3.pump.fun": 0.5,  # one lookup per new launch; answered 20 of 20 at this pace
 }
 
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
@@ -111,15 +116,27 @@ class PoliteClient:
         data: Any = None,
         content: bytes | str | None = None,
         allow_status: Collection[int] = (),
+        retries: int | None = None,
+        timeout: float | None = None,
+        follow_redirects: bool | None = None,
     ) -> FetchedResponse:
-        """Send a request; raise FetchError for HTTP errors not in ``allow_status``."""
+        """Send a request; raise FetchError for HTTP errors not in ``allow_status``.
+
+        ``retries``, ``timeout`` and ``follow_redirects`` override the client's own settings for this request
+        only. Each try waits for the host's interval, but redirects that httpx follows within a try do not."""
         host = urlsplit(url).hostname or ""
-        for attempt in range(self._max_retries + 1):
+        retries = self._max_retries if retries is None else retries
+        options: dict[str, Any] = {
+            "timeout": httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
+            "follow_redirects": httpx.USE_CLIENT_DEFAULT if follow_redirects is None else follow_redirects,
+        }
+        for attempt in range(retries + 1):
             self._wait_for(host)
             try:
-                r = self._client.request(method, url, params=params, headers=headers, data=data, content=content)
+                r = self._client.request(method, url, params=params, headers=headers, data=data, content=content,
+                                         **options)
             except httpx.TransportError as exc:
-                if attempt == self._max_retries:
+                if attempt == retries:
                     raise FetchError(f"{method} {url}: {exc}") from exc
                 delay = self._backoff(attempt, None)
                 log.warning("%s %s failed (%s); retrying in %.0fs", method, url, exc, delay)
@@ -134,7 +151,7 @@ class PoliteClient:
                 body=r.content,
                 fetched_at=datetime.now(timezone.utc),
             )
-            if r.status_code in RETRY_STATUSES and attempt < self._max_retries:
+            if r.status_code in RETRY_STATUSES and attempt < retries:
                 delay = self._backoff(attempt, r.headers.get("retry-after"))
                 log.warning("%s %s -> HTTP %s; retrying in %.0fs", method, resp.url, r.status_code, delay)
                 self._sleep(delay)

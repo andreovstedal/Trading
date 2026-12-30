@@ -89,9 +89,10 @@ def context(store: Store, periode: str, cache: Cache, now: datetime | None = Non
     newest = pumpfun.newest_launch(store)
     return {
         "version": version, "updated": updated, "fresh": fresh, "now": now,
-        # What has stopped, so the page does not look healthy: discovery (once it has found something), and the
-        # main account, which the Krypto account's pump.fun part follows, once it can no longer buy.
-        "newest_launch": newest, "discovery_stale": newest is not None and pumpfun.discovery_stale(newest, now),
+        # What has stopped, so the page does not look healthy: discovery (once it has run), and the main account,
+        # which the Krypto account's pump.fun part follows, once it can no longer buy.
+        "newest_launch": newest,
+        "discovery_stale": (newest is not None or updated is not None) and pumpfun.discovery_stale(newest, now),
         "stuck": p["started_at"] is not None and not pumpfun.can_trade(p["cash"], len(p["open"])),
         "paper": p, "hold": books["hold"], "trailing": books["trailing"], "closed": closed, "cards": CARDS,
         "movers": movers, "trail": pumpfun.TRAIL,
@@ -261,7 +262,7 @@ def export_json(store: Store, now: datetime | None = None) -> Iterator[str]:
 def export_analysis_json(store: Store, now: datetime | None = None) -> Iterator[str]:
     """Small enough to send on: every measured token (tradable and fully checked) without pump.fun's launch
     fields, how many tokens there are of every other kind, the fake accounts' trades and the account value.
-    About 1 MB a day; the full log is some 30 MB, nearly all of it launches that were never followed."""
+    About 1 MB a day; the full log is some 15 MB, nearly all of it launches that were never followed."""
     books = pumpfun.accounts(store)
     meta = {**_meta(books["take_profit"], now),
             "kind": "analysis: measured tokens only, and the price paths of this version's tokens that passed"}
@@ -288,9 +289,13 @@ def _price_paths(store: Store) -> dict[str, list[list[float]]]:
 
 
 def _compact(row: dict[str, Any]) -> dict[str, Any]:
-    """A token without what only identifies it on pump.fun; the links its creator added are kept as a count."""
+    """A token without what only identifies it on pump.fun; the links its creator added are kept as a count, and
+    how it was discovered and whether it is a Mayhem launch (unknown for the old list's launches) as they are."""
+    launch = row["launch"] or {}
     out = {k: v for k, v in row.items() if k not in ("launch", "discovered_at", "sampled")}
-    out["links"] = pumpfun._links(row["launch"])
+    out["links"] = pumpfun._links(launch)
+    out["discovered_via"] = launch.get("discovered_via")
+    out["mayhem"] = bool(launch.get("mayhem")) if launch.get("discovered_via") else None
     return out
 
 
@@ -338,7 +343,7 @@ def _meta(p: dict[str, Any], now: datetime | None) -> dict[str, Any]:
                               "highest since buying (trail_at, trail_price; trail_peak is the highest so far), "
                               "otherwise after 24 hours. The stup account (cliff_at, cliff_price) left the page "
                               "then: nothing pf3 buys can halve on the bonding curve, whose floor is the launch "
-                              "price.",
+                              "price, except pump.fun's Mayhem launches (see discovery).",
             "trades": "Each account's buys, oldest first: take_profit (the main account), hold (24 hours) and "
                       "trailing. sell_price is the price the sale was credited at.",
             "price_paths": "Analysis export: for this version's tokens that passed, every price seen as [seconds "
@@ -356,6 +361,33 @@ def _meta(p: dict[str, Any], now: datetime | None) -> dict[str, Any]:
             "price_history": "Every price seen for tokens that passed, and the open positions' quotes; the "
                              f"last {PRICE_HISTORY.days} days only.",
             "funnel": "Analysis export: how many sampled tokens there are of each kind, since only the measured "
-                      "ones are listed.",
+                      "ones are listed. discovery: 'old_list' for launches created before 3 December 2026 (pump.fun's "
+                      "own list), 'new_pools' after (GeckoTerminal); the two samples differ (see discovery), so "
+                      "compare them with care.",
+            "discovery": "Until 2 December 2026 new launches came from pump.fun's list of its newest coins, up to 50 "
+                         "a run (about 36 on average). It then closed, and none were found until discovery moved to "
+                         "the newest Solana pools on GeckoTerminal (discovered_via 'geckoterminal', 2 pages a run, "
+                         "about 27 launches) or, with a CoinGecko key, the same list from CoinGecko's API "
+                         "('coingecko', 1 page, about 14), with pump.fun's record of each launch looked up by its "
+                         "address. The earliest created_at among launches with a discovered_via marks when launches "
+                         "were found again. discovered_via and discovery_pages (pages read that run) are launch fields "
+                         "in the full export; the analysis export has discovered_via (null for the old list) and "
+                         "mayhem (null for the old list, which did not record it).",
+            "discovery_changes": "What differs since the switch. Fewer launches a run are seen, fewer still with a "
+                                 "key, so a creator's other launches are seen less often and 'serial' fires less "
+                                 "often. For tokens created within 24 hours after a gap in discovery (the switch, or "
+                                 "runs that found nothing; gaps show in created_at) 'serial' undercounts too, as the "
+                                 "creator's launches in the gap were never seen. Only pools on pump.fun's bonding "
+                                 "curve quoted in SOL are taken, a rule the old list had no need of: its launches "
+                                 "quoted in other tokens were stored, never priced and ended 'missing'. A launch is "
+                                 "stored only if pump.fun's lookup of it answered; each run's counts of launches "
+                                 "listed, looked up, failed and skipped are in its runs.summary.discovery. Launches "
+                                 "are found 1 to 3 minutes old instead of within about 1.5, so they are scored at "
+                                 "about 11.5 to 13 minutes old instead of a median of 10.9 (features.age_min, or "
+                                 "discovered_at - created_at in the full export), and peak_before, pump.fun's "
+                                 "all-time high when found, covers a longer start, which makes 'dumped' likelier. A "
+                                 "large share are pump.fun's Mayhem launches (launch.mayhem): they start at the "
+                                 "launch value, but their price can fall far below it, which a standard bonding "
+                                 "curve's cannot.",
         },
     }

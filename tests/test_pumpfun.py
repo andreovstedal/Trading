@@ -16,9 +16,15 @@ from sqlalchemy import func, select
 from nordic_signals import cli, jobs, pumpfun
 from nordic_signals.collectors import pumpfun as collector_module
 from nordic_signals.collectors.pumpfun import PumpFunCollector
+from nordic_signals.http import PoliteClient
 from nordic_signals.web import app as web
+from nordic_signals.web import pumpfun_page
 
-COINS = "https://frontend-api-v3.pump.fun/coins"
+NEW_POOLS = "https://api.geckoterminal.com/api/v2/networks/solana/new_pools"
+NEW_POOLS_WITH_KEY = "https://api.coingecko.com/api/v3/onchain/networks/solana/new_pools"
+COIN = "https://frontend-api-v3.pump.fun/coins-v3/"
+WSOL = "solana_So11111111111111111111111111111111111111112"
+USDC = "solana_EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 DEX = "https://api.dexscreener.com/tokens/v1/solana/"
 RPC = "https://api.mainnet-beta.solana.com/"
 T0 = datetime(2026, 10, 2, 12, 0, tzinfo=timezone.utc)
@@ -32,6 +38,50 @@ def coin(mint, creator, minutes_before=1, **extra):
             "created_timestamp": int(created.timestamp() * 1000), "chain_id": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
             "market_cap": 30.0, "usd_market_cap": 3600.0, "ath_market_cap": 3600.0, "complete": False,
             "associated_bonding_curve": f"{mint}-curve", **extra}
+
+
+def pool(mint, dex="pump-fun", quote=WSOL):
+    """A pool on GeckoTerminal's list of the newest Solana pools, as its API gives it."""
+    return {"id": f"solana_{mint}-pool", "type": "pool",
+            "attributes": {"address": f"{mint}-pool", "name": f"{mint.upper()} / SOL",
+                           "pool_created_at": "2026-10-02T11:59:00Z", "fdv_usd": "4000.0"},
+            "relationships": {"base_token": {"data": {"id": f"solana_{mint}", "type": "token"}},
+                              "quote_token": {"data": {"id": quote, "type": "token"}},
+                              "dex": {"data": {"id": dex, "type": "dex"}}}}
+
+
+class Launches:
+    """GeckoTerminal's newest Solana pools, page by page, and pump.fun's record of each coin, which a test can change
+    between runs. ``answers`` replaces the answer for a page number or a mint with a response, or a handler."""
+
+    def __init__(self, server: FakeServer, coins=(), *, url=NEW_POOLS):
+        self.records = {c["mint"]: c for c in coins}
+        self.pages = [[pool(m) for m in self.records], []]
+        self.answers = {}
+        server.add("GET", url, self.new_pools)
+        server.add_prefix("GET", COIN, self.coin)
+
+    def new_pools(self, request):
+        page = int(request.url.params["page"])
+        if page in self.answers:
+            return answer(self.answers[page], request)
+        return httpx.Response(200, json={"data": self.pages[page - 1] if page <= len(self.pages) else []})
+
+    def coin(self, request):
+        mint = request.url.path.rsplit("/", 1)[-1]
+        if mint in self.answers:
+            return answer(self.answers[mint], request)
+        if mint not in self.records:
+            return httpx.Response(404, json={"message": "Not found"})
+        return httpx.Response(200, json=self.records[mint])
+
+
+def answer(given, request):
+    return given(request) if callable(given) else given
+
+
+def no_answer(request):
+    raise httpx.ConnectError("connection refused", request=request)
 
 
 class Market:
@@ -83,12 +133,14 @@ def tokens(store):
 
 
 @pytest.fixture(autouse=True)
-def public_rpc(monkeypatch):
+def public_sources(monkeypatch):
+    """The public Solana node and GeckoTerminal without a key, whatever the machine running the tests has set."""
     monkeypatch.delenv("SOLANA_RPC_URL", raising=False)
+    monkeypatch.delenv("COINGECKO_API_KEY", raising=False)
 
 
 def test_discovery_samples_launches_and_keeps_the_rest(server, store):
-    server.add("GET", COINS, httpx.Response(200, json=[coin(f"m{i}", f"c{i % 3}") for i in range(6)]))
+    Launches(server, [coin(f"m{i}", f"c{i % 3}") for i in range(6)])
     Market(server)
 
     run(server, store, T0, sample=2)
@@ -102,8 +154,8 @@ def test_discovery_samples_launches_and_keeps_the_rest(server, store):
 
 def test_tokens_are_scored_followed_and_labelled(server, store):
     day_ago = int((T0 - timedelta(days=30)).timestamp())
-    server.add("GET", COINS, httpx.Response(200, json=[
-        coin("good", "alice"), coin("dumpy", "bob"), coin("dumpy2", "bob", minutes_before=2)]))
+    Launches(server, [
+        coin("good", "alice"), coin("dumpy", "bob"), coin("dumpy2", "bob", minutes_before=2)])
     market = Market(server)
     market.wallets = {"alice": [day_ago, day_ago + 3600],  # an ordinary month-old wallet
                       "bob": [int((T0 - timedelta(hours=2)).timestamp())]}  # created two hours before the launch
@@ -148,7 +200,7 @@ def test_tokens_are_scored_followed_and_labelled(server, store):
 
 
 def test_slow_phase_and_missing_prices(server, store):
-    server.add("GET", COINS, httpx.Response(200, json=[coin("a", "x"), coin("gone", "y")]))
+    Launches(server, [coin("a", "x"), coin("gone", "y")])
     market = Market(server)
     market.wallets = {"x": OLD_WALLET, "y": OLD_WALLET}
     market.prices = {"a": P, "gone": P}
@@ -173,7 +225,7 @@ def test_slow_phase_and_missing_prices(server, store):
 
 
 def test_misses_count_in_a_row_so_a_token_dexscreener_skips_now_and_then_is_kept(server, store):
-    server.add("GET", COINS, httpx.Response(200, json=[coin("a", "x"), coin("b", "y")]))
+    Launches(server, [coin("a", "x"), coin("b", "y")])
     market = Market(server)
     market.wallets = {"x": OLD_WALLET, "y": OLD_WALLET}
     market.prices = {"a": P, "b": P}
@@ -187,7 +239,7 @@ def test_misses_count_in_a_row_so_a_token_dexscreener_skips_now_and_then_is_kept
 
 
 def test_an_empty_answer_for_several_tokens_is_an_outage(server, store):
-    server.add("GET", COINS, httpx.Response(200, json=[coin(m, "x") for m in "abcde"]))
+    Launches(server, [coin(m, "x") for m in "abcde"])
     market = Market(server)
     market.wallets = {"x": OLD_WALLET}
     market.prices = {m: P for m in "abcde"}
@@ -203,7 +255,7 @@ def test_an_empty_answer_for_several_tokens_is_an_outage(server, store):
 def test_an_outage_is_judged_on_the_whole_run_not_one_batch(server, store, monkeypatch):
     """With 7 tokens asked in batches of 3, DexScreener's empty answers count against none, short last batch too."""
     monkeypatch.setattr(collector_module, "DEX_BATCH", 3)
-    server.add("GET", COINS, httpx.Response(200, json=[coin(m, "x") for m in "abcdefg"]))
+    Launches(server, [coin(m, "x") for m in "abcdefg"])
     market = Market(server)
     market.wallets = {"x": OLD_WALLET}
     market.prices = {m: P for m in "abcdefg"}
@@ -217,7 +269,7 @@ def test_an_outage_is_judged_on_the_whole_run_not_one_batch(server, store, monke
 
 
 def test_a_dexscreener_outage_counts_against_no_token(server, store):
-    server.add("GET", COINS, httpx.Response(200, json=[coin("a", "x")]))
+    Launches(server, [coin("a", "x")])
     market = Market(server)
     market.wallets = {"x": OLD_WALLET}
     market.prices = {"a": P}
@@ -235,7 +287,7 @@ def test_a_dexscreener_outage_counts_against_no_token(server, store):
 
 
 def test_a_failed_wallet_lookup_leaves_the_token_out(server, store):
-    server.add("GET", COINS, httpx.Response(200, json=[coin("a", "x")]))
+    Launches(server, [coin("a", "x")])
     market = Market(server)
     market.prices = {"a": P}
     server.add("POST", RPC, lambda _r: httpx.Response(429))
@@ -253,7 +305,7 @@ def test_a_failed_wallet_lookup_leaves_the_token_out(server, store):
 
 def test_holder_concentration_needs_a_private_rpc(server, store, monkeypatch):
     monkeypatch.setenv("SOLANA_RPC_URL", "https://rpc.example/")
-    server.add("GET", COINS, httpx.Response(200, json=[coin("whale", "w")]))
+    Launches(server, [coin("whale", "w")])
     market = Market(server)
     market.prices = {"whale": P}
     market.holders = {"whale": [("whale-curve", 600e6), ("big", 250e6), ("small", 100e6)]}  # the curve is not a holder
@@ -289,7 +341,7 @@ def test_warning_signs(features, expected):
 
 def test_only_tokens_with_real_money_are_measured(server, store):
     """At pump.fun's launch price a token has had no net buying; such tokens are scored but not followed."""
-    server.add("GET", COINS, httpx.Response(200, json=[coin("flat", "a"), coin("bought", "b"), coin("idle", "c")]))
+    Launches(server, [coin("flat", "a"), coin("bought", "b"), coin("idle", "c")])
     market = Market(server)
     market.wallets = {"a": OLD_WALLET, "b": OLD_WALLET, "c": OLD_WALLET}
     market.prices = {"flat": pumpfun.LAUNCH_PRICE * 1.02, "bought": pumpfun.LAUNCH_PRICE * 1.2,
@@ -314,7 +366,7 @@ def test_only_tokens_with_real_money_are_measured(server, store):
 
 
 def test_tokens_that_already_doubled_are_followed_but_not_bought(server, store):
-    server.add("GET", COINS, httpx.Response(200, json=[coin("calm", "a"), coin("doubled", "b")]))
+    Launches(server, [coin("calm", "a"), coin("doubled", "b")])
     market = Market(server)
     market.wallets = {"a": OLD_WALLET, "b": OLD_WALLET}
     market.prices = {"calm": pumpfun.LAUNCH_PRICE * 1.9, "doubled": pumpfun.LAUNCH_PRICE * 2}
@@ -357,7 +409,7 @@ def test_each_screen_version_and_main_account_has_its_own_history(store):
 
 
 def test_cli_runs_and_logs_the_collector(server, db_url, monkeypatch):
-    server.add("GET", COINS, httpx.Response(200, json=[coin("a", "x")]))
+    Launches(server, [coin("a", "x")])
     Market(server)
     monkeypatch.setattr(cli, "PoliteClient", server.client)
 
@@ -370,28 +422,53 @@ def test_cli_runs_and_logs_the_collector(server, db_url, monkeypatch):
         assert run_row["summary"]["tables"]["pf_tokens"]["inserted"] == 1
 
 
-def broken_list(kind):
-    """pump.fun's list of new launches, broken in one of the ways it can be."""
-    if kind == "no answer":
-        def refuse(request):
-            raise httpx.ConnectError("connection refused", request=request)
-        return refuse
-    return {"HTTP 404": httpx.Response(404, json={"message": "Cannot GET /coins"}),
-            "not JSON": httpx.Response(200, text="<html>Down for maintenance</html>"),
-            "empty list": httpx.Response(200, json=[]),
-            "no usable launch": httpx.Response(200, json=[{"name": "no address"}, coin("e", "x", chain_id="eth")])}[kind]
+LOCKED = httpx.Response(403, json={"statusCode": 403, "path": "/coins-v3/x", "message": "Client not allowed"})
+
+
+def break_discovery(launches, kind):
+    """Discovery broken in one of the ways it can be: GeckoTerminal's page 1, or pump.fun's lookups of four new
+    launches."""
+    page_1 = {
+        "HTTP 404": httpx.Response(404, json={"errors": [{"status": "404", "title": "Not Found"}]}),
+        "HTTP 503": httpx.Response(503, headers={"Retry-After": "0"}),  # never retried, Retry-After or not
+        "no answer": no_answer,
+        "not JSON": httpx.Response(200, text="<html>Down for maintenance</html>"),
+        "no list of pools": httpx.Response(200, json={"errors": [{"title": "Bad request"}]}),
+        "no pools": httpx.Response(200, json={"data": []}),
+        "no pump.fun launch": httpx.Response(200, json={"data": [
+            pool("grad", dex="pumpswap"), pool("dbc", dex="meteora-dbc"),
+            pool("usd", quote=USDC), pool("pq", quote="solana_Hcjgpump")]}),
+    }
+    if kind in page_1:
+        launches.answers[1] = page_1[kind]
+        return
+    new = [coin(m, "z") for m in ("n1", "n2", "n3", "n4")]
+    launches.records.update({c["mint"]: c for c in new})
+    launches.pages[0] = [pool(c["mint"]) for c in new]
+    for c in new:
+        launches.answers[c["mint"]] = LOCKED if kind == "lookups refused" else httpx.Response(200, json={
+            **c, "chain_id": "eth:1"})
 
 
 @pytest.mark.parametrize("kind, reason", [
-    ("HTTP 404", "/coins?offset=0&limit=50&sort=created_timestamp&order=DESC&includeNsfw=true -> HTTP 404"),
-    ("no answer", "connection refused"), ("not JSON", "answered something that is not JSON"),
-    ("empty list", "listed none that could be used"), ("no usable launch", "listed none that could be used")])
+    ("HTTP 404", "GET https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1 -> HTTP 404"),
+    ("HTTP 503", "new_pools?page=1 -> HTTP 503"),
+    ("no answer", "connection refused"),
+    ("not JSON", "new_pools?page=1 answered something that is not JSON"),
+    ("no list of pools", "new_pools?page=1 answered without a list of pools"),
+    ("no pools", "listed no pump.fun launch quoted in SOL among 0 new pools"),
+    ("no pump.fun launch", "listed no pump.fun launch quoted in SOL among 4 new pools"),
+    ("lookups refused", "coins-v3/{mint} failed for the first 3 of 4 new launches (3 × HTTP 403), so pump.fun may "
+                        "have locked the lookup; the rest were not tried"),
+    ("no usable record", "coins-v3/{mint} failed for the first 3 of 4 new launches (3 × no usable record)")])
 def test_a_failed_discovery_fails_the_run_once_the_rest_is_done(server, store, kind, reason):
-    """From 2 December 2026 the list answered HTTP 404 and every run was logged as a success, with a warning."""
+    """From 2 December 2026 pump.fun's list answered HTTP 404 and every run was logged as a success, with a warning.
+    Nothing in discovery is asked twice in a run: page 1 once, and the lookups stop after 3 failures in a row."""
     market = held_and_other(server, store)  # "held" was bought at T0 + 11 minutes
-    server.add("GET", COINS, broken_list(kind))
+    break_discovery(market.launches, kind)
     market.prices["held"] = 2 * P
     later = T0 + timedelta(minutes=16)
+    server.requests.clear()
 
     with server.client() as client:
         assert jobs.run_source(store, client, "pumpfun", sample=20, now=later, rng=random.Random(0)) is None
@@ -399,12 +476,511 @@ def test_a_failed_discovery_fails_the_run_once_the_rest_is_done(server, store, k
     (logged,) = store.last_runs()
     assert logged["ok"] is False and logged["error"].startswith("DiscoveryFailed: no new launches: ")
     assert reason in logged["error"]
+    asked = [r.url.path for r in server.requests if r.url.host != "api.dexscreener.com"]
+    if kind.startswith("lookups") or kind == "no usable record":  # page 2 is not read once the lookup is locked
+        assert asked == [urlpath(NEW_POOLS), "/coins-v3/n1", "/coins-v3/n2", "/coins-v3/n3"]
+    else:
+        assert asked == [urlpath(NEW_POOLS)]
     # The rest of the run was done: the open position was followed, and the account's value recorded.
     held = tokens(store)["held"]
     assert held["last_price"] == 2 * P and pumpfun._aware(held["last_checked_at"]) == later
     e = store.table("pf_equity")
     assert pumpfun._aware(store.scalar(select(func.max(e.c.at)))) == later
     assert logged["summary"]["tables"]["pf_tokens"] == {"inserted": 0, "updated": 2}  # both measured tokens followed
+
+
+def urlpath(url):
+    return httpx.URL(url).path
+
+
+def test_discovery_takes_pump_fun_launches_quoted_in_sol_from_geckoterminal_and_pump_funs_records(server, store):
+    mayhem = {"state": "active", "mode": "auto"}
+    launches = Launches(server, [
+        coin("a", "x", twitter="https://x.com/a", reply_count=7, real_sol_reserves=1e9, mayhem=mayhem,
+             mayhem_state="active", quote_mint="11111111111111111111111111111111", protocol="pump"),
+        coin("b", "y", mayhem=None), coin("c", "z", minutes_before=-0.25)])  # c: created after the run began
+    launches.pages = [
+        [pool("a"), pool("grad", dex="pumpswap"), pool("b"), pool("a"), pool("dbc", dex="meteora-dbc"),
+         pool("usdc", quote=USDC), pool("pq", quote="solana_Hcjgpump"),
+         # Addresses that are not letters and digits would change the lookup's path or break the request.
+         pool("a/../../coins?x=1"), pool("bad\nmint"), pool("bad\x00mint"), pool("")],
+        [pool("b"), pool("c"), {"id": "odd"}, "not a pool"],  # pages overlap, and an odd entry is passed over
+    ]
+
+    summary = run(server, store, T0)
+
+    asked = [(r.url.host, r.url.path, dict(r.url.params)) for r in server.requests]
+    assert asked == [("api.geckoterminal.com", urlpath(NEW_POOLS), {"page": "1"}),
+                     *(("frontend-api-v3.pump.fun", f"/coins-v3/{m}", {}) for m in "ab"),  # a once, though listed twice
+                     ("api.geckoterminal.com", urlpath(NEW_POOLS), {"page": "2"}),
+                     ("frontend-api-v3.pump.fun", "/coins-v3/c", {})]  # page 1's launches are looked up first
+    gecko, lookup = server.requests[0], server.requests[1]
+    assert gecko.headers["accept"] == "application/json;version=20230203" and "x-cg-demo-api-key" not in gecko.headers
+    assert "origin" not in lookup.headers and lookup.headers["user-agent"].startswith("Mozilla/5.0 (compatible; nordic")
+    assert summary.fetches == 5 and summary.warnings == [] and summary.tables["pf_tokens"].inserted == 3
+    assert summary.as_dict()["discovery"] == {"via": "geckoterminal", "pages": 2, "listed": 3, "new": 3, "found": 3,
+                                              "failed": {}, "skipped": 0}
+    rows = tokens(store)
+    assert sorted(rows) == ["a", "b", "c"]
+    assert rows["a"]["launch"] == {"market_cap": 30.0, "usd_market_cap": 3600.0, "ath_market_cap": 3600.0,
+                                   "complete": False, "associated_bonding_curve": "a-curve",
+                                   "twitter": "https://x.com/a", "mayhem": mayhem,
+                                   "quote_mint": "11111111111111111111111111111111", "protocol": "pump",
+                                   "discovered_via": "geckoterminal", "discovery_pages": 2}
+    assert "mayhem" not in rows["b"]["launch"]  # a launch that is not in Mayhem mode
+    assert rows["a"]["creator"] == "x" and pumpfun._aware(rows["a"]["created_at"]) == T0 - timedelta(minutes=1)
+    assert rows["a"]["peak_before"] == pytest.approx(30 / 1e9) and rows["a"]["status"] == "new"
+    assert pumpfun._aware(rows["a"]["discovered_at"]) == T0
+    # A page read later in the run can list a launch created after it began: found no earlier than created.
+    assert pumpfun._aware(rows["c"]["discovered_at"]) == pumpfun._aware(rows["c"]["created_at"]) > T0
+
+
+def test_launches_already_stored_are_not_looked_up_again(server, store):
+    launches = Launches(server, [coin("a", "x"), coin("b", "y")])
+    run(server, store, T0)
+    launches.records["c"] = coin("c", "z")
+    launches.pages[1] = [pool("b"), pool("c")]
+    server.requests.clear()
+
+    run(server, store, T0 + timedelta(minutes=5))
+
+    assert [r.url.path for r in server.requests if r.url.host == "frontend-api-v3.pump.fun"] == ["/coins-v3/c"]
+    assert sorted(tokens(store)) == ["a", "b", "c"]
+
+
+def test_discovery_keeps_its_distance_and_never_asks_twice(server, store):
+    """GeckoTerminal's keyless limit is about 5 calls a minute, shared by everyone on the IP address, and it sends
+    Retry-After: 0 with a 429, which the shared client would take as leave to ask again at once."""
+    launches = Launches(server, [coin("a", "x"), coin("b", "y")])
+    waits = []
+    with PoliteClient(transport=httpx.MockTransport(server), sleep=waits.append, clock=lambda: 0.0) as client:
+        PumpFunCollector(client, store).run(sample=20, now=T0, rng=random.Random(0))
+        assert waits == [0.5, 15.0]  # the second lookup half a second after the first; page 2 15 s after page 1
+        # Short timeouts, so a source that hangs holds up the lane's other jobs only briefly.
+        assert [(r.url.host, r.extensions["timeout"]["read"]) for r in server.requests] == [
+            ("api.geckoterminal.com", 20.0), ("frontend-api-v3.pump.fun", 10.0), ("frontend-api-v3.pump.fun", 10.0),
+            ("api.geckoterminal.com", 20.0)]
+
+        launches.answers[1] = httpx.Response(429, headers={"Retry-After": "0"})
+        server.requests.clear()
+        summary = PumpFunCollector(client, store).run(sample=20, now=T0 + timedelta(minutes=5), rng=random.Random(0))
+    assert [r.url.host for r in server.requests if r.url.host != "api.dexscreener.com"] == ["api.geckoterminal.com"]
+    assert summary.warnings[0] == ("GeckoTerminal svarte HTTP 429 (for mange forespørsler), så ingen nye lanseringer "
+                                   "ble hentet denne gangen. Neste kjøring prøver igjen.")
+
+
+def test_a_429_on_page_1_skips_the_run_with_a_warning(server, store):
+    """A rate limit shared with strangers says nothing about the source; pump.fun goes stale if it lasts 6 hours."""
+    market = held_and_other(server, store)
+    market.launches.answers[1] = httpx.Response(429, json={"status": {"error_code": 429}})
+    market.prices["held"] = 2 * P
+    later = T0 + timedelta(minutes=16)
+
+    with server.client() as client:
+        summary = jobs.run_source(store, client, "pumpfun", sample=20, now=later, rng=random.Random(0))
+
+    (logged,) = store.last_runs()
+    assert logged["ok"] is True and logged["error"] is None
+    assert logged["summary"]["warnings"] == summary.warnings and "GeckoTerminal svarte HTTP 429" in summary.warnings[0]
+    assert tokens(store)["held"]["last_price"] == 2 * P  # the rest of the run was done
+
+
+@pytest.mark.parametrize("page_2, why", [
+    (httpx.Response(429, headers={"Retry-After": "0"}), None),
+    (httpx.Response(500), "HTTP 500"), (no_answer, "ikke noe svar"), (httpx.Response(200, text="<html>"), "ikke JSON"),
+    (httpx.Response(200, json={"data": {"id": "x"}}), "ingen liste over pooler")])
+def test_paging_stops_at_the_first_page_that_cannot_be_read(server, store, monkeypatch, page_2, why):
+    monkeypatch.setattr(collector_module, "PAGES", 3)
+    launches = Launches(server, [coin("a", "x"), coin("b", "y")])
+    launches.pages = [[pool("a")], [pool("b")], [pool("b")]]
+    launches.answers[2] = page_2
+
+    with server.client() as client:
+        summary = jobs.run_source(store, client, "pumpfun", sample=20, now=T0, rng=random.Random(0))
+
+    assert summary is not None and sorted(tokens(store)) == ["a"]  # page 1's launches are kept
+    assert [r.url.params["page"] for r in server.requests if r.url.host == "api.geckoterminal.com"] == ["1", "2"]
+    (warning,) = summary.warnings
+    if why is None:
+        assert warning == ("GeckoTerminal svarte HTTP 429 (for mange forespørsler) på side 2 av de nye poolene, så "
+                           "denne kjøringen bruker bare side 1.")
+    else:
+        assert warning == (f"GeckoTerminals side 2 av de nye poolene kunne ikke leses ({why}), så denne kjøringen "
+                           "bruker bare side 1.")
+
+
+def test_launches_pump_fun_cannot_look_up_are_skipped_with_a_warning(server, store):
+    launches = Launches(server, [coin(m, "x") for m in ("a", "b", "c", "d", "e")])
+    launches.answers.update({"a": LOCKED, "c": no_answer, "d": httpx.Response(200, json=coin("other", "x"))})
+
+    with server.client() as client:
+        summary = jobs.run_source(store, client, "pumpfun", sample=20, now=T0, rng=random.Random(0))
+
+    assert sorted(tokens(store)) == ["b", "e"]
+    assert summary.warnings == ["3 av 5 nye lanseringer ble hoppet over fordi pump.fun-oppslaget feilet (1 × HTTP "
+                                "403, 1 × ikke noe svar, 1 × ingen brukbar oppføring)."]
+    assert summary.as_dict()["discovery"] == {
+        "via": "geckoterminal", "pages": 2, "listed": 5, "new": 5, "found": 2, "skipped": 0,
+        "failed": {"HTTP 403": 1, "no answer": 1, "no usable record": 1}}
+
+
+def test_too_few_lookups_to_tell_a_lock_from_a_blip_only_warn(server, store):
+    launches = Launches(server, [coin("a", "x"), coin("b", "y")])
+    launches.answers.update({"a": LOCKED, "b": LOCKED})
+
+    with server.client() as client:
+        summary = jobs.run_source(store, client, "pumpfun", sample=20, now=T0, rng=random.Random(0))
+
+    assert summary is not None and tokens(store) == {}
+    assert summary.warnings == ["2 av 2 nye lanseringer ble hoppet over fordi pump.fun-oppslaget feilet (2 × HTTP "
+                                "403)."]
+
+
+def test_a_429_from_pump_fun_stops_the_lookups_for_the_run(server, store):
+    launches = Launches(server, [coin(m, "x") for m in ("a", "b", "c", "d")])
+    launches.answers["b"] = httpx.Response(429, headers={"Retry-After": "0"})
+
+    summary = run(server, store, T0)
+
+    assert [r.url.path for r in server.requests if r.url.host == "frontend-api-v3.pump.fun"] == ["/coins-v3/a",
+                                                                                                "/coins-v3/b"]
+    assert sorted(tokens(store)) == ["a"]
+    assert summary.warnings == ["pump.fun svarte HTTP 429 (for mange forespørsler), så 3 av 4 nye lanseringer ble "
+                                "hoppet over denne gangen."]
+
+
+def test_a_lock_is_told_apart_from_a_blip_at_exactly_three_lookups(server, store):
+    launches = Launches(server, [coin(m, "x") for m in ("a", "b", "c")])
+    launches.answers.update({m: LOCKED for m in "abc"})
+
+    with server.client() as client:
+        assert jobs.run_source(store, client, "pumpfun", sample=20, now=T0, rng=random.Random(0)) is None
+
+    (logged,) = store.last_runs()
+    assert logged["error"].endswith("coins-v3/{mint} failed for all 3 new launches (3 × HTTP 403), so pump.fun may "
+                                    "have locked the lookup; the next try is after 2026-10-02 13:00 UTC")
+    assert logged["summary"]["discovery"]["skipped"] == 0
+
+
+def pumpfun_run(server, store, at):
+    """One scheduled run, logged in runs: what it asked GeckoTerminal and pump.fun, and how it was logged."""
+    server.requests.clear()
+    with server.client() as client:
+        jobs.run_source(store, client, "pumpfun", sample=20, now=at, rng=random.Random(0))
+    asked = [r.url.path for r in server.requests if r.url.host != "api.dexscreener.com"]
+    return asked, [r for r in store.last_runs() if r["source"] == "pumpfun"][0]
+
+
+def test_a_locked_lookup_is_asked_again_only_after_an_hour(server, store):
+    """pump.fun answered every lookup with HTTP 403, "Client not allowed", from 30 December 2026: a client it has
+    turned away does not knock every 5 minutes, and the runs in between fail, saying until when."""
+    launches = Launches(server, [coin(m, "x") for m in ("a", "b", "c", "d")])
+    launches.answers.update({m: LOCKED for m in "abcd"})
+    looked_up = [urlpath(NEW_POOLS), "/coins-v3/a", "/coins-v3/b", "/coins-v3/c"]
+    first = {"since": T0.isoformat(), "probed": T0.isoformat(), "reason": "3 × HTTP 403"}
+
+    asked, logged = pumpfun_run(server, store, T0)
+    assert asked == looked_up and logged["ok"] is False
+    assert logged["error"].endswith("the rest were not tried; the next try is after 2026-10-02 13:00 UTC")
+    assert logged["summary"]["discovery"]["locked"] == first
+
+    asked, logged = pumpfun_run(server, store, T0 + timedelta(minutes=55))
+    assert asked == [] and logged["ok"] is False
+    assert logged["error"] == ("DiscoveryFailed: no new launches: pump.fun's lookup has refused this client since "
+                               "2026-10-02 12:00 UTC (3 × HTTP 403 at the last try, 2026-10-02 12:00 UTC), so "
+                               "discovery is paused until 2026-10-02 13:00 UTC")
+    assert logged["summary"]["discovery"]["locked"] == first
+
+    # An hour on, it asks again; a run that cannot tell (GeckoTerminal busy) keeps the record, and the next one asks.
+    launches.answers[1] = httpx.Response(429)
+    asked, logged = pumpfun_run(server, store, T0 + timedelta(hours=1))
+    assert asked == [urlpath(NEW_POOLS)] and logged["ok"] is True
+    assert logged["summary"]["discovery"]["locked"] == first
+    del launches.answers[1]
+    asked, logged = pumpfun_run(server, store, T0 + timedelta(minutes=65))
+    assert asked == looked_up and logged["ok"] is False
+    again = {**first, "probed": (T0 + timedelta(minutes=65)).isoformat()}
+    assert logged["summary"]["discovery"]["locked"] == again
+    assert logged["error"].endswith("; the next try is after 2026-10-02 14:05 UTC")
+    asked, logged = pumpfun_run(server, store, T0 + timedelta(minutes=70))
+    assert asked == [] and "since 2026-10-02 12:00 UTC" in logged["error"] and "13:05 UTC)" in logged["error"]
+
+    # Once pump.fun answers again, the launches are stored and the record ends.
+    launches.answers.clear()
+    launches.records = {"e": coin("e", "x", minutes_before=-124)}
+    launches.pages = [[pool("e")], []]
+    asked, logged = pumpfun_run(server, store, T0 + timedelta(minutes=125))
+    assert asked == [urlpath(NEW_POOLS), "/coins-v3/e", urlpath(NEW_POOLS)] and logged["ok"] is True
+    assert "locked" not in logged["summary"]["discovery"] and "e" in tokens(store)
+    asked, logged = pumpfun_run(server, store, T0 + timedelta(minutes=130))
+    assert asked == [urlpath(NEW_POOLS), urlpath(NEW_POOLS)] and logged["ok"] is True
+
+
+def hangs(request):
+    raise httpx.ReadTimeout("timed out", request=request)
+
+
+@pytest.mark.parametrize("failure, reason", [
+    (httpx.Response(503), "3 × HTTP 503"),
+    (hangs, "3 × no answer"),
+    (httpx.Response(200, json={"mint": "other"}), "3 × no usable record"),
+    ("mixed", "2 × HTTP 403, 1 × HTTP 502")])
+def test_a_lookup_that_is_down_rather_than_refused_is_asked_again_at_the_next_run(server, store, failure, reason):
+    """Only a refusal says pump.fun has turned this client away; a timeout or a 5xx (pump.fun or Cloudflare having a
+    bad minute) pausing discovery for an hour would lose some 300 launches for nothing."""
+    launches = Launches(server, [coin(m, "x") for m in ("a", "b", "c", "d")])
+    launches.answers.update({"a": LOCKED, "b": httpx.Response(502), "c": LOCKED} if failure == "mixed" else
+                            {m: failure for m in "abcd"})
+    looked_up = [urlpath(NEW_POOLS), "/coins-v3/a", "/coins-v3/b", "/coins-v3/c"]
+
+    asked, logged = pumpfun_run(server, store, T0)
+    assert asked == looked_up and logged["ok"] is False
+    assert logged["error"].endswith(f"({reason}), so pump.fun may be down; the rest were not tried")
+    assert "locked" not in logged["summary"]["discovery"]
+
+    launches.answers.clear()
+    asked, logged = pumpfun_run(server, store, T0 + timedelta(minutes=5))
+    assert asked[:2] == [urlpath(NEW_POOLS), "/coins-v3/a"] and logged["ok"] is True
+    assert sorted(tokens(store)) == ["a", "b", "c", "d"]
+
+
+def test_lookups_stop_after_three_unanswered_once_one_was_answered(server, store):
+    """pump.fun answering every other lookup and hanging on the rest never fails 3 in a row, but each hang waits
+    LOOKUP_TIMEOUT, so 3 unanswered in all end the lookups for the run."""
+    mints = [f"m{i}" for i in range(27)]
+    launches = Launches(server, [coin(m, "x") for m in mints])
+    launches.answers.update({m: hangs for m in mints[1::2]})
+
+    with server.client() as client:
+        summary = jobs.run_source(store, client, "pumpfun", sample=50, now=T0, rng=random.Random(0))
+
+    assert [r.url.path for r in server.requests] == [urlpath(NEW_POOLS), *(f"/coins-v3/{m}" for m in mints[:6])]
+    assert sorted(tokens(store)) == ["m0", "m2", "m4"]
+    assert summary.warnings == [
+        "pump.fun svarte ikke på 3 oppslag, så 21 av 27 nye lanseringer ble hoppet over denne gangen.",
+        "3 av 27 nye lanseringer ble hoppet over fordi pump.fun-oppslaget feilet (3 × ikke noe svar)."]
+    assert summary.as_dict()["discovery"]["skipped"] == 21
+
+
+@pytest.mark.parametrize("locked", [
+    {"since": "yesterday", "probed": "2026-10-02T11:59:00+00:00", "reason": "3 × HTTP 403"},
+    {"since": "2026-10-02T11:00:00", "probed": "2026-10-02T11:59:00", "reason": "3 × HTTP 403"},  # no time zone
+    {"since": "2026-10-02T11:00:00+00:00", "probed": "2026-10-02T11:59:00+00:00"},
+    "locked"])
+def test_a_lock_record_this_code_did_not_write_is_ignored(server, store, locked):
+    Launches(server, [coin("a", "x")])
+    run_id = store.start_run("pumpfun")
+    store.finish_run(run_id, ok=False, summary={"discovery": {"locked": locked}}, error="DiscoveryFailed: ...")
+
+    asked, logged = pumpfun_run(server, store, T0)
+
+    assert asked == [urlpath(NEW_POOLS), "/coins-v3/a", urlpath(NEW_POOLS)] and logged["ok"] is True
+    assert "a" in tokens(store)
+
+
+def test_lookups_stop_after_three_failures_in_a_row_once_one_was_answered(server, store):
+    """pump.fun answering one lookup (a cached answer, say) and hanging on the rest: each would wait for the
+    timeout, and the pumpfun lane's other jobs (the quotes every minute) would wait behind them."""
+    mints = [f"m{i}" for i in range(27)]
+    launches = Launches(server, [coin(m, "x") for m in mints])
+
+    def hangs(request):
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    launches.answers.update({m: hangs for m in mints[1:]})
+
+    with server.client() as client:
+        summary = jobs.run_source(store, client, "pumpfun", sample=50, now=T0, rng=random.Random(0))
+
+    assert [r.url.path for r in server.requests] == [urlpath(NEW_POOLS), *(f"/coins-v3/{m}" for m in mints[:4])]
+    assert sorted(tokens(store)) == ["m0"]  # page 2 is not read either: its lookups would go the same way
+    assert summary.warnings == [
+        "pump.fun-oppslaget feilet 3 ganger på rad, så 23 av 27 nye lanseringer ble hoppet over denne gangen.",
+        "3 av 27 nye lanseringer ble hoppet over fordi pump.fun-oppslaget feilet (3 × ikke noe svar)."]
+    assert summary.as_dict()["discovery"] == {"via": "geckoterminal", "pages": 1, "listed": 27, "new": 27,
+                                              "found": 1, "failed": {"no answer": 3}, "skipped": 23}
+
+
+def corrupt_gzip(request):
+    return httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=b"not gzip at all")
+
+
+@pytest.mark.parametrize("odd, why", [
+    (corrupt_gzip, "ikke noe svar"),
+    (httpx.Response(302, headers={"Location": "https://frontend-api-v3.pump.fun/coins-v3/n2"}), "HTTP 302"),
+    ({"created_timestamp": "1790000000000"}, "ingen brukbar oppføring"),
+    ({"created_timestamp": None}, "ingen brukbar oppføring"),
+    ({"created_timestamp": 0}, "ingen brukbar oppføring"),
+    ({"created_timestamp": True}, "ingen brukbar oppføring"),
+    ({"created_timestamp": 1e300}, "ingen brukbar oppføring"),
+    ("no created_timestamp", "ingen brukbar oppføring")])
+def test_an_odd_answer_from_pump_fun_skips_that_launch_only(server, store, odd, why):
+    """Answers of a shape the lookup did not expect used to end the whole run, so the open positions went
+    unfollowed; a redirect is not followed, so it cannot skip the host's interval."""
+    market = held_and_other(server, store)
+    launches = market.launches
+    new = {"n1": coin("n1", "z"), "n2": coin("n2", "z")}
+    launches.records.update(new)
+    launches.pages[0] = [pool("n1"), pool("n2")]
+    if odd == "no created_timestamp":
+        launches.answers["n2"] = httpx.Response(200, json={k: v for k, v in new["n2"].items()
+                                                           if k != "created_timestamp"})
+    elif isinstance(odd, dict):
+        launches.answers["n2"] = httpx.Response(200, json={**new["n2"], **odd})
+    else:
+        launches.answers["n2"] = odd
+    market.prices["held"] = 2 * P
+    later = T0 + timedelta(minutes=16)
+    server.requests.clear()
+
+    with server.client() as client:
+        summary = jobs.run_source(store, client, "pumpfun", sample=20, now=later, rng=random.Random(0))
+
+    assert summary is not None and "n1" in tokens(store) and "n2" not in tokens(store)
+    assert summary.warnings == [f"1 av 2 nye lanseringer ble hoppet over fordi pump.fun-oppslaget feilet (1 × {why})."]
+    assert [r.url.path for r in server.requests if r.url.host == "frontend-api-v3.pump.fun"] == ["/coins-v3/n1",
+                                                                                                "/coins-v3/n2"]
+    assert tokens(store)["held"]["last_price"] == 2 * P
+
+
+def test_anything_else_wrong_in_discovery_fails_it_once_the_rest_is_done(server, store):
+    """A record of a shape nobody foresaw, here a name the database cannot store: discovery fails, naming the
+    error, and the open positions are still followed."""
+    market = held_and_other(server, store)
+    market.launches.records["n1"] = coin("n1", "z", name={"text": "not a string"})
+    market.launches.pages[0] = [pool("n1")]
+    market.prices["held"] = 2 * P
+    later = T0 + timedelta(minutes=16)
+
+    with server.client() as client:
+        assert jobs.run_source(store, client, "pumpfun", sample=20, now=later, rng=random.Random(0)) is None
+
+    (logged, *_) = store.last_runs()
+    assert logged["error"].startswith("DiscoveryFailed: no new launches: ") and "n1" not in tokens(store)
+    held = tokens(store)["held"]
+    assert held["last_price"] == 2 * P and pumpfun._aware(held["last_checked_at"]) == later
+    e = store.table("pf_equity")
+    assert pumpfun._aware(store.scalar(select(func.max(e.c.at)))) == later
+
+
+def test_the_clients_retries_are_left_on_for_the_rest_of_the_run(server, store):
+    """Discovery asks once, but DexScreener and Solana RPC are still asked again after a 503 in the same run."""
+    market = held_and_other(server, store)
+    market.launches.answers[1] = httpx.Response(503, headers={"Retry-After": "0"})
+    market.prices["held"] = 2 * P
+    dex = []
+
+    def flaky(handler):
+        def answer(request):
+            dex.append(request)
+            return httpx.Response(503, headers={"Retry-After": "0"}) if len(dex) == 1 else handler(request)
+        return answer
+
+    server.prefix_routes = [(m, host, prefix, flaky(h) if host == "api.dexscreener.com" else h)
+                            for m, host, prefix, h in server.prefix_routes]
+    server.requests.clear()
+
+    with server.client() as client:
+        assert jobs.run_source(store, client, "pumpfun", sample=20, now=T0 + timedelta(minutes=16),
+                               rng=random.Random(0)) is None  # page 1's 503 fails discovery
+
+    assert [r.url.host for r in server.requests].count("api.geckoterminal.com") == 1  # not asked again
+    assert len(dex) == 2 and tokens(store)["held"]["last_price"] == 2 * P  # asked again, and followed
+
+
+SECRET = "CG-test-key-that-must-never-show"
+
+
+@pytest.mark.parametrize("refused", [401, 403])
+def test_a_coingecko_key_switches_to_its_api_and_never_shows(server, store, monkeypatch, caplog, refused):
+    monkeypatch.setenv("COINGECKO_API_KEY", SECRET)
+    launches = Launches(server, [coin("a", "x"), coin("b", "y")], url=NEW_POOLS_WITH_KEY)
+    market = Market(server)
+    market.prices = {"a": P, "b": P}
+
+    with server.client() as client:
+        assert jobs.run_source(store, client, "pumpfun", sample=20, now=T0, rng=random.Random(0)) is not None
+        launches.answers[1] = httpx.Response(429)
+        rate_limited = jobs.run_source(store, client, "pumpfun", sample=20, now=T0 + timedelta(minutes=11),
+                                       rng=random.Random(0))  # a and b are scored: DexScreener and RPC are asked
+        launches.answers[1] = httpx.Response(refused, json={"status": {"error_code": 10002, "error_message": "bad"}})
+        assert jobs.run_source(store, client, "pumpfun", sample=20, now=T0 + timedelta(minutes=16),
+                               rng=random.Random(0)) is None
+
+    gecko = [r for r in server.requests if r.url.host in ("api.coingecko.com", "api.geckoterminal.com")]
+    assert [(r.url.host, r.url.path, dict(r.url.params)) for r in gecko] == [
+        ("api.coingecko.com", "/api/v3/onchain/networks/solana/new_pools", {"page": "1"})] * 3  # one page a run
+    assert all(r.headers["x-cg-demo-api-key"] == SECRET and SECRET not in str(r.url) for r in gecko)
+    # The key goes to CoinGecko only: not to pump.fun, DexScreener or Solana RPC.
+    others = [r for r in server.requests if r.url.host != "api.coingecko.com"]
+    assert {"frontend-api-v3.pump.fun", "api.dexscreener.com", "api.mainnet-beta.solana.com"} <= {
+        r.url.host for r in others}
+    assert not any("x-cg-demo-api-key" in r.headers or SECRET in str(r.headers) for r in others)
+    rows = tokens(store)
+    assert sorted(rows) == ["a", "b"]
+    assert {r["launch"]["discovered_via"] for r in rows.values()} == {"coingecko"}  # not the keyless list's name
+    assert {r["launch"]["discovery_pages"] for r in rows.values()} == {1}
+    assert rate_limited.warnings[0].startswith("CoinGecko svarte HTTP 429")
+    refused_run, *_ = store.last_runs()
+    assert refused_run["error"] == ("DiscoveryFailed: no new launches: CoinGecko refused the key in "
+                                    "COINGECKO_API_KEY (GET https://api.coingecko.com/api/v3/onchain/networks/solana/"
+                                    f"new_pools?page=1 -> HTTP {refused}); check the variable")
+    runs = store.query(select(store.table("runs")))
+    assert len(runs) == 3 and SECRET not in json.dumps([dict(r) for r in runs], default=str)
+    assert SECRET not in json.dumps(list(rows.values()), default=str)
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.parametrize("key", ["CG-secret-key\nX-Other: 1", "\u201cCG-secret-key\u201d", "CG-secret key", "CG-a"])
+def test_a_key_that_is_not_a_plain_key_is_never_sent_and_never_shows(server, store, monkeypatch, caplog, key):
+    """A line break or smart quotes pasted into the Railway variable: a header cannot carry them, and the error
+    would quote the key in full on the Data page and in the log."""
+    market = held_and_other(server, store)
+    Launches(server, [coin("n1", "z")], url=NEW_POOLS_WITH_KEY)
+    monkeypatch.setenv("COINGECKO_API_KEY", key)
+    market.prices["held"] = 2 * P
+    server.requests.clear()
+
+    with server.client() as client:
+        assert jobs.run_source(store, client, "pumpfun", sample=20, now=T0 + timedelta(minutes=16),
+                               rng=random.Random(0)) is None
+
+    assert [r for r in server.requests if r.url.host != "api.dexscreener.com"] == []  # nothing sent at all
+    (logged, *_) = store.last_runs()
+    assert logged["error"] == ("DiscoveryFailed: no new launches: COINGECKO_API_KEY does not hold a plain CoinGecko "
+                               "key (only letters, digits, - and _), so it was not sent; check the variable")
+    assert tokens(store)["held"]["last_price"] == 2 * P  # the rest of the run was done
+    runs = json.dumps([dict(r) for r in store.query(select(store.table("runs")))], default=str)
+    assert key.strip() not in runs and key.strip() not in caplog.text
+
+
+def test_an_error_that_quotes_the_key_is_stored_without_it(server, store, monkeypatch, caplog):
+    monkeypatch.setenv("COINGECKO_API_KEY", SECRET)
+    launches = Launches(server, [coin("a", "x")], url=NEW_POOLS_WITH_KEY)
+
+    def quoting(request):
+        raise httpx.ConnectError(f"refused {request.headers['x-cg-demo-api-key']}", request=request)
+
+    launches.answers[1] = quoting
+    with server.client() as client:
+        assert jobs.run_source(store, client, "pumpfun", sample=20, now=T0, rng=random.Random(0)) is None
+
+    (logged,) = store.last_runs()
+    assert logged["error"].endswith("new_pools: refused ***") and SECRET not in caplog.text
+
+
+def test_discovery_follows_no_redirect(server, store, monkeypatch):
+    """A redirect would skip the host's interval and could take the key to another host."""
+    monkeypatch.setenv("COINGECKO_API_KEY", SECRET)
+    launches = Launches(server, [coin("a", "x")], url=NEW_POOLS_WITH_KEY)
+    launches.answers[1] = httpx.Response(302, headers={"Location": "https://elsewhere.example/new_pools"})
+
+    with server.client() as client:
+        assert jobs.run_source(store, client, "pumpfun", sample=20, now=T0, rng=random.Random(0)) is None
+
+    assert "elsewhere.example" not in {r.url.host for r in server.requests}
+    (logged,) = store.last_runs()
+    assert logged["error"].endswith("new_pools?page=1 -> HTTP 302")
 
 
 def test_an_account_below_one_stake_with_nothing_open_cannot_trade_and_discovery_goes_stale(store):
@@ -433,6 +1009,17 @@ def test_the_page_says_when_discovery_or_the_main_account_has_stopped(store, db_
     assert 'id="pf-discovery-stale"' not in working and 'id="pf-stuck"' not in working
 
 
+def test_the_page_says_when_discovery_has_found_nothing_yet(store, db_url, monkeypatch):
+    with page_client(db_url, monkeypatch) as client:
+        never_ran = client.get("/pumpfun").text
+        run_id = store.start_run("pumpfun")
+        store.finish_run(run_id, ok=False, summary={}, error="DiscoveryFailed: no new launches: ...")
+        failing = client.get("/pumpfun").text
+
+    assert 'id="pf-discovery-stale"' not in never_ran
+    assert 'id="pf-discovery-stale"' in failing and "Ingen lanseringer funnet ennå." in failing
+
+
 def test_measurement_page(server, store, db_url, monkeypatch):
     from fastapi.testclient import TestClient
 
@@ -442,6 +1029,13 @@ def test_measurement_page(server, store, db_url, monkeypatch):
     with TestClient(web.create_app(db_url)) as client:
         page = client.get("/pumpfun").text
     assert "Ingen målinger ennå" in page and "Ingen bags akkurat nå" in page and 'class="degen"' in page
+    # GeckoTerminal's and CoinGecko's terms: a credit beside the launch figures, the CoinGecko phrase as they give it.
+    credit = re.search(r'<p class="small muted" id="pf-sources">(.*?)</p>', page, re.S).group(1)
+    assert re.sub(r"\s+", " ", credit).startswith(
+        'Nye lanseringer finnes via <a href="https://www.geckoterminal.com" target="_blank" rel="noopener">'
+        'GeckoTerminal</a>. Powered by <a href="https://www.coingecko.com/en/api/" target="_blank" '
+        'rel="noopener">Coingecko API</a>.')
+    assert page.index("Lanseringer sett") < page.index('id="pf-sources"')
 
     test_tokens_are_scored_followed_and_labelled(server, store)
     with TestClient(web.create_app(db_url)) as client:
@@ -579,8 +1173,9 @@ def test_prices_of_tokens_that_passed_are_kept_for_a_week(server, store):
 def held_and_other(server, store):
     """Two tokens scored at T0 + 11 minutes: "held" passes and is bought, "other" (a fresh wallet) does not."""
     month_ago = int((T0 - timedelta(days=30)).timestamp())
-    server.add("GET", COINS, httpx.Response(200, json=[coin("held", "alice"), coin("other", "bob")]))
+    launches = Launches(server, [coin("held", "alice"), coin("other", "bob")])
     market = Market(server)
+    market.launches = launches
     market.wallets = {"alice": [month_ago, month_ago + 3600], "bob": [int((T0 - timedelta(hours=2)).timestamp())]}
     market.prices = {"held": P, "other": P}
     run(server, store, T0)
@@ -887,8 +1482,8 @@ def test_the_take_profit_line_is_recorded_by_follows_and_quotes(server, store, d
 
 
 def test_hype_is_recorded_when_scored(server, store):
-    server.add("GET", COINS, httpx.Response(200, json=[
-        coin("loud", "a", twitter="https://x.com/loud", telegram="https://t.me/loud"), coin("calm", "b")]))
+    Launches(server, [
+        coin("loud", "a", twitter="https://x.com/loud", telegram="https://t.me/loud"), coin("calm", "b")])
     market = Market(server)
     market.wallets = {"a": OLD_WALLET, "b": OLD_WALLET}
     market.prices = {"loud": P, "calm": P}
@@ -929,10 +1524,13 @@ def test_the_page_compares_the_trailing_account(server, store, db_url, monkeypat
 def test_the_small_analysis_log(server, store, db_url, monkeypatch):
     kept = (1 - pumpfun.FEE) ** 2
     test_tokens_are_scored_followed_and_labelled(server, store)
-    with store.engine.begin() as conn:  # a dead token: scored but never measured
-        conn.execute(store.table("pf_tokens").insert().values(
-            mint="dead", creator="c", created_at=T0, discovered_at=T0, sampled=True, status="scored", scored_at=T0,
-            screen_version=pumpfun.SCREEN_VERSION, active=False, complete=True, passed=False, price_t=1.0, misses=0))
+    after = pumpfun.NEW_POOLS_FROM + timedelta(days=30)
+    with store.engine.begin() as conn:  # dead tokens, scored but never measured: one from the old list, one since
+        for mint, created in (("dead", T0), ("dead2", after)):
+            conn.execute(store.table("pf_tokens").insert().values(
+                mint=mint, creator="c", created_at=created, discovered_at=created, sampled=True, status="scored",
+                scored_at=created, screen_version=pumpfun.SCREEN_VERSION, active=False, complete=True, passed=False,
+                price_t=1.0, misses=0))
     with page_client(db_url, monkeypatch) as client:
         small = client.get("/pumpfun/export-analyse.json")
         full = client.get("/pumpfun/export.json")
@@ -943,10 +1541,16 @@ def test_the_small_analysis_log(server, store, db_url, monkeypatch):
     assert list(data) == ["meta", "funnel", "tokens", "trades", "equity", "price_paths"]
     assert [t["mint"] for t in data["tokens"]] == ["dumpy2", "dumpy", "good"]  # measured only, oldest first
     assert all("launch" not in t and t["links"] == 0 for t in data["tokens"])
+    # How each was discovered, and whether it is a Mayhem launch (unknown for the old list's launches).
+    assert all(t["discovered_via"] == "geckoterminal" and t["mayhem"] is False for t in data["tokens"])
+    assert pumpfun_page._compact({"launch": {"twitter": "x"}})["mayhem"] is None  # the old list's
+    assert pumpfun_page._compact({"launch": {"discovered_via": "coingecko", "mayhem": {"state": "active"}}})[
+        "mayhem"] is True
     dead = [f for f in data["funnel"] if f["status"] == "scored"]
-    assert dead == [{"screen_version": pumpfun.SCREEN_VERSION, "status": "scored", "active": False, "complete": True,
-                     "passed": False, "tokens": 1}]
-    assert sum(f["tokens"] for f in data["funnel"]) == 4
+    assert dead == [{"screen_version": pumpfun.SCREEN_VERSION, "discovery": discovery, "status": "scored",
+                     "active": False, "complete": True, "passed": False, "tokens": 1}
+                    for discovery in ("new_pools", "old_list")]  # before and after pump.fun's own list closed
+    assert sum(f["tokens"] for f in data["funnel"]) == 5
     assert list(data["trades"]) == ["take_profit", "hold", "trailing"]
     assert [t["mint"] for t in data["trades"]["hold"]] == ["good"] and data["trades"]["trailing"][0]["trail"] is False
     hours = [round(seconds / 3600) for seconds, _ in data["price_paths"]["good"]]

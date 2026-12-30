@@ -46,7 +46,9 @@ The stup account, which sold a position as soon as a price at or below half its 
 way for it. On the bonding curve a token's price cannot fall below the launch price, where it is when every
 buyer has sold back, so since version 3 buys only below twice the launch price, nothing it buys can halve
 before it graduates: in its first 18 hours none of 84 did, against 198 of the 473 tokens it measured but
-stopped. Each measured token's first price at or below half (``CLIFF``) is still recorded, for the log.
+stopped. Each measured token's first price at or below half (``CLIFF``) is still recorded, for the log. That
+floor holds for the standard curve only: pump.fun's Mayhem launches, a large share of those found since the
+switch to GeckoTerminal (``launch.mayhem``), start at the launch price but can fall far below it.
 
 ``snapshot`` records the main account's value after every collector run, for the chart, and ``histories``
 gives each position's result over time.
@@ -81,14 +83,16 @@ from datetime import datetime, timedelta, timezone
 from statistics import mean, median, quantiles
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from .store import Store, utcnow
 
 SCREEN_VERSION = "pf3"
 COLLAPSE_LEVEL = 0.10  # collapsed: at most 10 % of the peak since scoring
 # pump.fun's bonding curve at launch: 30 virtual SOL against 1,073,000,191 virtual tokens, a market value of
-# about 27.96 SOL. Some launches use a cheaper curve; they stay below this and are never tradable here.
+# about 27.96 SOL. Some launches use a cheaper curve; they stay below this and are never tradable here. pump.fun's
+# Mayhem launches start at this value too, but their price can then fall far below it, which the standard curve's
+# cannot (launch.mayhem, recorded from the switch to GeckoTerminal on).
 LAUNCH_PRICE = 30 / 1_073_000_191  # SOL per token
 REAL_MONEY = 1.10  # tradable from 10 % above the launch price: about 1.5 SOL of net buying
 FEE = 0.0125  # per trade on the bonding curve: 0.95 % to pump.fun and 0.30 % to the token's creator
@@ -99,6 +103,10 @@ HORIZONS = (("price_1h", "peak_1h", "1 time"), ("price_6h", "peak_6h", "6 timer"
 PAPER_START = 10.0  # SOL in the fake-money account
 PAPER_STAKE = 0.1  # SOL into every token that passes
 STALE_AFTER = timedelta(hours=6)  # no newer launch found: discovery has stopped (pump.fun launches every few seconds)
+# pump.fun's own list of its newest coins found the launches created until the morning of 2 December 2026, when it
+# closed; nothing was found after that until discovery moved to GeckoTerminal's list of new pools, so launches created
+# from this day on came from there (collectors/pumpfun.py).
+NEW_POOLS_FROM = datetime(2026, 12, 3, tzinfo=timezone.utc)
 PAPER_HOLD = timedelta(hours=24)
 CLIFF = 0.5  # the stup line, recorded for the log: the first price seen at or below half the buy price
 TAKE_PROFIT = 1.0  # the main account: sold once a position is up 100 % after fees, worth twice its cost ...
@@ -610,9 +618,11 @@ def log_rows(store: Store, *, measured_only: bool = False) -> Iterator[dict[str,
 
 
 def funnel(store: Store) -> list[dict[str, Any]]:
-    """How many sampled tokens there are of each kind: screen version, status, tradable, fully checked, passed."""
+    """How many sampled tokens there are of each kind: screen version, how they were discovered (pump.fun's old
+    list or the new pools, see ``NEW_POOLS_FROM``), status, tradable, fully checked, passed."""
     t = store.table("pf_tokens")
-    keys = (t.c.screen_version, t.c.status, t.c.active, t.c.complete, t.c.passed)
+    discovery = case((t.c.created_at < NEW_POOLS_FROM, "old_list"), else_="new_pools").label("discovery")
+    keys = (t.c.screen_version, discovery, t.c.status, t.c.active, t.c.complete, t.c.passed)
     rows = store.query(select(*keys, func.count().label("tokens")).where(t.c.sampled.is_(True)).group_by(*keys))
     return sorted((dict(r) for r in rows), key=lambda r: tuple(str(v) for v in r.values()))
 

@@ -23,6 +23,7 @@ class RunSummary:
     fetches: int = 0
     tables: dict[str, UpsertResult] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    details: dict[str, Any] = field(default_factory=dict)  # a collector's own counts, kept beside the rest
 
     def add(self, table: str, result: UpsertResult) -> None:
         self.tables.setdefault(table, UpsertResult())
@@ -33,6 +34,7 @@ class RunSummary:
             "fetches": self.fetches,
             "tables": {t: {"inserted": r.inserted, "updated": r.updated} for t, r in self.tables.items()},
             "warnings": self.warnings,
+            **self.details,
         }
 
 
