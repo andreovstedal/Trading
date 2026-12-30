@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 from conftest import FakeServer
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from nordic_signals import cli, jobs, pumpfun
 from nordic_signals.collectors import pumpfun as collector_module
@@ -368,6 +368,69 @@ def test_cli_runs_and_logs_the_collector(server, db_url, monkeypatch):
         (run_row,) = store.last_runs()
         assert run_row["source"] == "pumpfun" and run_row["ok"] is True
         assert run_row["summary"]["tables"]["pf_tokens"]["inserted"] == 1
+
+
+def broken_list(kind):
+    """pump.fun's list of new launches, broken in one of the ways it can be."""
+    if kind == "no answer":
+        def refuse(request):
+            raise httpx.ConnectError("connection refused", request=request)
+        return refuse
+    return {"HTTP 404": httpx.Response(404, json={"message": "Cannot GET /coins"}),
+            "not JSON": httpx.Response(200, text="<html>Down for maintenance</html>"),
+            "empty list": httpx.Response(200, json=[]),
+            "no usable launch": httpx.Response(200, json=[{"name": "no address"}, coin("e", "x", chain_id="eth")])}[kind]
+
+
+@pytest.mark.parametrize("kind, reason", [
+    ("HTTP 404", "/coins?offset=0&limit=50&sort=created_timestamp&order=DESC&includeNsfw=true -> HTTP 404"),
+    ("no answer", "connection refused"), ("not JSON", "answered something that is not JSON"),
+    ("empty list", "listed none that could be used"), ("no usable launch", "listed none that could be used")])
+def test_a_failed_discovery_fails_the_run_once_the_rest_is_done(server, store, kind, reason):
+    """From 2 December 2026 the list answered HTTP 404 and every run was logged as a success, with a warning."""
+    market = held_and_other(server, store)  # "held" was bought at T0 + 11 minutes
+    server.add("GET", COINS, broken_list(kind))
+    market.prices["held"] = 2 * P
+    later = T0 + timedelta(minutes=16)
+
+    with server.client() as client:
+        assert jobs.run_source(store, client, "pumpfun", sample=20, now=later, rng=random.Random(0)) is None
+
+    (logged,) = store.last_runs()
+    assert logged["ok"] is False and logged["error"].startswith("DiscoveryFailed: no new launches: ")
+    assert reason in logged["error"]
+    # The rest of the run was done: the open position was followed, and the account's value recorded.
+    held = tokens(store)["held"]
+    assert held["last_price"] == 2 * P and pumpfun._aware(held["last_checked_at"]) == later
+    e = store.table("pf_equity")
+    assert pumpfun._aware(store.scalar(select(func.max(e.c.at)))) == later
+    assert logged["summary"]["tables"]["pf_tokens"] == {"inserted": 0, "updated": 2}  # both measured tokens followed
+
+
+def test_an_account_below_one_stake_with_nothing_open_cannot_trade_and_discovery_goes_stale(store):
+    assert pumpfun.can_trade(pumpfun.PAPER_STAKE, 0) and pumpfun.can_trade(0.05, 1)  # a sale can bring cash back
+    assert not pumpfun.can_trade(0.0999, 0)
+    assert pumpfun.newest_launch(store) is None and pumpfun.discovery_stale(None, T0)
+    add_token(store, "a", T0, "done")
+    add_token(store, "b", T0 + timedelta(hours=2), "done")
+    assert pumpfun.newest_launch(store) == T0 + timedelta(hours=2)
+    assert pumpfun.newest_launch(store, T0 + timedelta(hours=1)) == T0  # what had been found by then
+    assert not pumpfun.discovery_stale(T0, T0 + pumpfun.STALE_AFTER)
+    assert pumpfun.discovery_stale(T0, T0 + pumpfun.STALE_AFTER + timedelta(seconds=1))
+
+
+def test_the_page_says_when_discovery_or_the_main_account_has_stopped(store, db_url, monkeypatch):
+    monkeypatch.setattr(pumpfun, "PAPER_START", 0.05)  # less than one stake: the token that passes is skipped
+    add_token(store, "a", T0, "done", price_24h=1.0)
+    with page_client(db_url, monkeypatch) as client:
+        stopped = client.get("/pumpfun").text
+        monkeypatch.setattr(pumpfun, "PAPER_START", 10.0)
+        add_token(store, "fresh", datetime.now(timezone.utc) - timedelta(hours=1), "new", passed=False)
+        working = client.get("/pumpfun").text
+
+    assert 'id="pf-discovery-stale"' in stopped and "Ingen nye lanseringer funnet siden" in stopped
+    assert 'id="pf-stuck"' in stopped and "0,050&nbsp;SOL, mindre enn innsatsen på 0,1&nbsp;SOL" in stopped
+    assert 'id="pf-discovery-stale"' not in working and 'id="pf-stuck"' not in working
 
 
 def test_measurement_page(server, store, db_url, monkeypatch):

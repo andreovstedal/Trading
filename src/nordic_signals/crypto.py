@@ -13,15 +13,26 @@ time, so only the prices are stored (``collectors.crypto``), and late prices cor
   after Firi's costs and tax.
 * **The trend rule** (its comparison). Every Monday at 00:00 UTC, on Sunday's close, a coin is held only while its
   price is above its average over the last 200 days; below it, its share waits in NOK until a later Monday finds it
-  above again. A coin with less than 200 days of closes is held. In the backtest it cut the worst fall from -81 % to
-  -58 %, but after costs and tax it earned less than holding: 37.9 % a year against 40.3 % from July 2018, 44.6 %
-  against 51.7 % from November 2020.
+  above again. A coin with less than 200 days of closes is held. In the backtest (B3, prices to 7 October 2026) it
+  cut the worst fall from -81 % to -58 %, but after costs and tax it earned less than holding: 37.9 % a year against
+  40.3 % from July 2018, 44.6 % against 51.7 % from November 2020. That comparison swings with the end date: on
+  prices to 23 December 2026 (B5) the rule made 34.1 % a year from July 2018 against holding's 32.3 %. Holding rests
+  on the backtest's other two tests, which every rule still fails widely: the median 3-year window and Bitcoin's
+  2010-18 holdout.
 * **Rebalancing.** On the first of each month at 00:00 UTC, every coin the rule holds and the pump.fun part go back
   to their share of the account, unless they are already within a fifth of it (``TOLERANCE``): that keeps the
   50/30/20 split without paying for small trades. When those trades need more money than there is, the parts above
   their share pay for it; money left over goes to the coins below theirs, then to the pump.fun part. The cash of
   the coins the rule does not hold counts as a part of its own, with their share as its target. That night's check
   also applies the trend rule.
+* **A pump.fun part that cannot trade** gets no top-up. From 1 January 2027 (``PUMP_PAUSE_FROM``), while the account
+  it follows cannot buy at the decision (``pumpfun.can_trade``: cash below one stake and nothing open, so it never
+  will again), the month buys nothing for the part and sells nothing to pay for it: the coins that would have paid
+  stay as they are, and money that was spare stays in cash. The check says so (``note``) when the month would have
+  bought the top-up: SOL is only sent for at least 1 SOL (``WITHDRAWAL_SHARE``). Selling from the part is
+  unchanged, and the top-ups come back once the account can trade. Earlier months bought as before. The page and
+  the export mark the part stale while the account cannot trade, or while discovery has found no new launch for
+  ``pumpfun.STALE_AFTER`` (``pump_stale``).
 * **Prices and fees.** Firi's price list (checked 5 October 2026): 0.7 % of each trade. A trade is a market order
   at the first prices collected after the decision, buying at the best ask and selling at the best bid of Firi's
   NOK order book, so the spread is paid too: in the first days about 0.3 % for Bitcoin, 0.6-1.2 % for the smaller
@@ -32,8 +43,8 @@ time, so only the prices are stored (``collectors.crypto``), and late prices cor
 * **Value.** Coins at the middle of Firi's best bid and ask, the pump.fun part at its SOL's value; the cost of
   selling is paid when something is sold.
 
-``accounts`` gives the main account (buy and hold) and the trend rule beside it; both rebalance the same way and
-have the same pump.fun part.
+``accounts`` gives the main account (buy and hold) and the trend rule beside it; both rebalance the same way, and
+give the pump.fun part the same 20 % share, valued by the same index. Each holds its own SOL in it.
 
 Change ``ACCOUNT`` and ``STARTED_AT`` when the rules change, and the account starts again from scratch.
 """
@@ -48,7 +59,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 
-from . import text
+from . import pumpfun, text
 from .store import Store, utcnow
 
 ACCOUNT = "krypto-1"  # a new name starts a new account; move STARTED_AT with it
@@ -88,6 +99,11 @@ DECIDE_AT = time(0, 0)  # UTC: the day before has closed
 MIN_TRADE = 10.0  # NOK: smaller trades are left out
 CASH = "NOK"  # the monthly rebalancing's key for the cash of the coins the trend rule does not hold
 WITHDRAWAL_SHARE = 0.05  # SOL is bought for the pump.fun part only if sending it costs at most this share
+# Monthly rebalancings decided from then on skip the top-up of a pump.fun part whose account cannot trade. Earlier
+# ones replay as they were: 1 November 2026 topped up an account that could not buy at the decision (a state of the
+# old replay, which flipped until 5 November), and 1 December one left with 0.057 SOL and a single near-worthless
+# position, so it could still trade at the decision; it froze at 07:11 that day.
+PUMP_PAUSE_FROM = datetime(2027, 1, 1, tzinfo=timezone.utc)
 
 
 # The prices
@@ -95,17 +111,30 @@ WITHDRAWAL_SHARE = 0.05  # SOL is bought for the pump.fun part only if sending i
 @dataclass
 class Prices:
     """What the replay needs: Firi's best bid and ask at each collector run that got every market, the coins' daily
-    closes, and the pump.fun main account's value over time as an index."""
+    closes, and the pump.fun main account's value over time as an index, with its cash and open positions at each
+    reading."""
     runs: list[tuple[datetime, dict[str, tuple[float, float]]]]
     closes: dict[str, tuple[list[date], list[float]]]
     pump_times: list[datetime] = field(default_factory=list)
     pump_index: list[float] = field(default_factory=list)
+    pump_states: list[tuple[float, int]] = field(default_factory=list)
 
     def pump(self, at: datetime) -> float:
         k = bisect.bisect_right(self.pump_times, at)
         if k:
             return self.pump_index[k - 1]
         return self.pump_index[0] if self.pump_index else 1.0
+
+    def pump_state(self, at: datetime) -> tuple[float, int] | None:
+        """The followed account's cash (SOL) and open positions at its latest reading by ``at``; None before any.
+        Each reading was recorded when it was taken, so this is what was known then."""
+        k = bisect.bisect_right(self.pump_times, at)
+        return self.pump_states[k - 1] if k and self.pump_states else None
+
+    def pump_trading(self, at: datetime) -> bool | None:
+        """Whether the followed account could still trade at ``at`` (``pumpfun.can_trade``); None before any reading."""
+        state = self.pump_state(at)
+        return None if state is None else pumpfun.can_trade(*state)
 
     def latest(self, now: datetime) -> tuple[datetime, dict[str, tuple[float, float]]] | None:
         k = bisect.bisect_right([at for at, _ in self.runs], now)
@@ -127,8 +156,8 @@ def load(store: Store) -> Prices:
         days, values = closes.setdefault(symbols[r["symbol"]], ([], []))
         days.append(datetime.fromtimestamp(r["ts"], timezone.utc).date())
         values.append(r["close"])
-    times, index = _pump_index(store, STARTED_AT - timedelta(days=1))
-    return Prices([(at, books) for at, books in runs.items() if markets <= books.keys()], closes, times, index)
+    times, index, states = _pump_index(store, STARTED_AT - timedelta(days=1))
+    return Prices([(at, books) for at, books in runs.items() if markets <= books.keys()], closes, times, index, states)
 
 
 def freshness(store: Store) -> tuple[str, datetime | None]:
@@ -140,8 +169,9 @@ def freshness(store: Store) -> tuple[str, datetime | None]:
     return stamp, max((t for t in (quoted, pumped) if t), default=None)
 
 
-def _pump_index(store: Store, since: datetime) -> tuple[list[datetime], list[float]]:
-    """The pump.fun main account's value from ``since`` as an index starting at 1. It moves with the account's
+def _pump_index(store: Store, since: datetime) -> tuple[list[datetime], list[float], list[tuple[float, int]]]:
+    """The pump.fun main account's value from ``since`` as an index starting at 1, and its cash and open positions
+    at each reading. It moves with the account's
     value in SOL; a new screen version or account name (``pumpfun.MAIN_ACCOUNT``, for new rules or a corrected
     replay) carries on from the level where the last one ended, so a change is never booked as a gain or a loss, and
     one that has been replaced never counts again (a deploy overlap, a rollback). The old replay could flip between
@@ -149,8 +179,9 @@ def _pump_index(store: Store, since: datetime) -> tuple[list[datetime], list[flo
     e = store.table("pf_equity")
     times: list[datetime] = []
     index: list[float] = []
+    states: list[tuple[float, int]] = []
     level, last, recent, ended = 1.0, None, [], set()
-    for r in store.query(select(e.c.at, e.c.equity, e.c.screen_version, e.c.account)
+    for r in store.query(select(e.c.at, e.c.equity, e.c.cash, e.c.open_positions, e.c.screen_version, e.c.account)
                          .where(e.c.at >= since).order_by(e.c.at)):
         key = (r["screen_version"], r["account"])
         if key in ended:
@@ -167,7 +198,26 @@ def _pump_index(store: Store, since: datetime) -> tuple[list[datetime], list[flo
         recent = [*recent[-(CARRY_READINGS - 1):], level]
         times.append(_aware(r["at"]))
         index.append(level)
-    return times, index
+        states.append((r["cash"], r["open_positions"]))
+    return times, index, states
+
+
+def pump_stale(prices: Prices, newest_launch: datetime | None, at: datetime) -> list[str]:
+    """Why the pump.fun part stands still at ``at``, in plain Norwegian; empty while it can move. The account it
+    follows cannot trade (``pumpfun.can_trade``), so the part is only SOL; or discovery has found no launch for
+    ``pumpfun.STALE_AFTER`` (``newest_launch`` is the newest created by ``at``), so the account gets nothing new to
+    buy."""
+    reasons = []
+    state = prices.pump_state(at)
+    if state is not None and not pumpfun.can_trade(*state):
+        reasons.append(f"Kontoen den følger på pump.fun-siden har {text.number(state[0], 3)} SOL, mindre enn "
+                       f"innsatsen på {text.number(pumpfun.PAPER_STAKE, 1)} SOL, og ingen åpne posisjoner, så den "
+                       "kan ikke kjøpe flere tokens. Delen er bare SOL nå.")
+    if pumpfun.discovery_stale(newest_launch, at):
+        found = (f"har ikke funnet nye lanseringer siden {text.date_time(newest_launch)}" if newest_launch
+                 else "har ikke funnet noen lanseringer ennå")
+        reasons.append(f"pump.fun-siden {found}, så hovedkontoen der får ingen nye tokens å kjøpe.")
+    return reasons
 
 
 def trend(closes: tuple[list[date], list[float]] | None, before: date) -> dict[str, Any] | None:
@@ -266,8 +316,15 @@ class _Book:
             elif kind == "month" and abs(held - target) > TOLERANCE * target:
                 moves[key] = (target - held, f"Månedlig rebalansering fra {text.percent(held / value, 1)} til "
                                              f"{text.percent(weight, 0)}")
+        # A pump.fun part whose account cannot trade gets no top-up (from PUMP_PAUSE_FROM): what the month would have
+        # bought for it is left where it is, so no coin is sold to pay for it either.
+        state = prices.pump_state(decided)
+        paused = (kind == "month" and decided >= PUMP_PAUSE_FROM and state is not None
+                  and not pumpfun.can_trade(*state))
+        held_back = moves.pop(None)[0] if paused and moves.get(None, (0.0, ""))[0] > 0 else 0.0
         # The cash that stays: on the first of the month, the share of the coins the rule does not hold.
-        keep = self._settle(moves, parts, value, switched) if kind == "month" else 0.0
+        keep, skipped = self._settle(moves, parts, value, switched, paused) if kind == "month" else (0.0, 0.0)
+        held_back = held_back or skipped
         before = len(self.trades)
         # Sales first, so their money is there for the purchases.
         for key, (change, reason) in moves.items():
@@ -282,14 +339,22 @@ class _Book:
         self.started_at = self.started_at or at
         self.checks.append({"decided_at": decided, "at": at, "kind": kind, "value": value,
                             "trades": len(self.trades) - before, "wanted": wanted, "views": views})
+        # Noted only if the month would have bought it (``_buy_part``): a top-up too small to be worth sending SOL
+        # for, or for a part whose index is dead, would have stayed in cash anyway, so nothing was held back.
+        if held_back > MIN_TRADE and index > 0 and _worth_sending(held_back, books[SOL]):
+            self.checks[-1].update(pumpfun_held_back=held_back, note=(
+                f"pump.fun-delen fikk ikke påfyll på {text.nok(held_back)}: kontoen den følger, hadde "
+                f"{text.number(state[0], 3)} SOL, mindre enn innsatsen på {text.number(pumpfun.PAPER_STAKE, 1)} SOL, "
+                "og ingen åpne posisjoner, så den kan ikke kjøpe flere tokens. Pengene ble der de var."))
 
     def _settle(self, moves: dict[str | None, tuple[float, str]], parts: dict[str | None, tuple[float, float, float]],
-                value: float, switched: set[str]) -> float:
+                value: float, switched: set[str], paused: bool = False) -> tuple[float, float]:
         """The month's money in and out, and the cash to keep. The cash of the coins the trend rule does not hold is
         a part too, with their share as its target, once the coins the rule switches have been bought or sold. What
         the parts outside their band need beyond the spare cash is sold from the parts within their band and above
         their target, and what is left over goes to those below it: first the coins, then the pump.fun part, where
-        a purchase pays a fixed fee to send the SOL."""
+        a purchase pays a fixed fee to send the SOL. ``paused``: the pump.fun part gets none of it, and the second
+        value returned is what it would have got, which stays in cash."""
         share = max(0.0, value - sum(target for _, target, _ in parts.values()))
         cash = self.cash - sum(change for key, (change, _) in moves.items() if key in switched)
         keep = cash if abs(cash - share) <= TOLERANCE * share else share
@@ -305,7 +370,7 @@ class _Book:
             gaps = {key: target - held for key, (held, target, _) in others.items() if held < target and key}
             reason = "med pengene som ble til overs"
         else:
-            return keep
+            return keep, 0.0
         total = sum(gaps.values())
         moved = min(abs(spare), total)
         for key, gap in gaps.items():
@@ -319,15 +384,19 @@ class _Book:
         held, target, weight = others.get(None, (0.0, 0.0, PUMPFUN))
         top_up = min(spare - moved, target - held)
         if spare > 0 and top_up > MIN_TRADE:
+            if paused:
+                return keep, top_up
             moves[None] = (top_up, f"Månedlig rebalansering fra {text.percent(held / value, 1)} mot "
                                    f"{text.percent(weight, 0)}, {reason}")
-        return keep
+        return keep, 0.0
 
     def _sell_part(self, key: str | None, amount: float, everything: bool, books: dict[str, tuple[float, float]],
                    index: float, at: datetime, decided: datetime, kind: str, reason: str) -> float:
         """Sell ``amount`` NOK of a part at the middle price (all of it when its target is nothing); returns what
         the sale brought in."""
         if key is None:
+            if index <= 0:  # the followed account is worth nothing, and so is the part: nothing to sell
+                return 0.0
             book = books[SOL]
             sol = min(amount / mid_price(book), self.pump.units * index)
             return self._sell("pump.fun", "pump.fun-delen", "pumpfun", self.pump, sol / index, book, at, decided,
@@ -345,9 +414,9 @@ class _Book:
             return
         if key is None:
             book = books[SOL]
-            sol = spend / (book[1] * (1 + FEE))
-            if SOL_WITHDRAWAL > WITHDRAWAL_SHARE * sol:  # too little to be worth sending
+            if not _worth_sending(spend, book) or index <= 0:  # too little to be worth sending, or a dead index
                 return
+            sol = spend / (book[1] * (1 + FEE))
             trade = self._buy("pump.fun", "pump.fun-delen", "pumpfun", self.pump, sol, book, at, decided, kind,
                               f"{reason}: SOL kjøpt og sendt til lommeboken", per_unit=index,
                               units=(sol - SOL_WITHDRAWAL) / index)
@@ -393,15 +462,19 @@ class _Book:
         trade = {"at": at, "decided_at": decided, "kind": kind, "side": side, "asset": asset, "name": name,
                  "part": part, "qty": qty, "price": price, "mid": mid, "value": qty * price, "fee": fee,
                  "spread": spread, "withdrawal": 0.0, "cash": cash, "result": None, "result_pct": None,
-                 "reason": reason}
+                 "reason": reason, "pumpfun_stale": None}
         self.trades.append(trade)
         return trade
 
 
-def account(store: Store, now: datetime | None = None, *, trend: bool = True,
+def account(store: Store | None, now: datetime | None = None, *, trend: bool = True,
             prices: Prices | None = None) -> dict[str, Any]:
     """The account replayed from the start up to ``now``: each decision is carried out at the first prices collected
-    after it (a decision without them yet is pending), and the account is valued at each collection."""
+    after it (a decision without them yet is pending), and the account is valued at each collection.
+
+    ``store`` may be None when ``prices`` is given (``research/b3_crypto/crosscheck.py`` replays its own closes): the
+    replay reads nothing else from it. Only the display's discovery lookups need it, so without one a pump.fun
+    trade's ``pumpfun_stale`` stays None and the summary knows of no launch."""
     now = now or utcnow()
     prices = prices or load(store)
     book = _Book(trend)
@@ -415,7 +488,13 @@ def account(store: Store, now: datetime | None = None, *, trend: bool = True,
             i += 1
         if book.started_at is not None:
             book.history.append((at, book.value(books, prices.pump(at))))
-    return _summary(book, prices, now, planned[i:])
+    if store is not None:
+        for trade in book.trades:  # whether the pump.fun part stood still when its trade was decided
+            if trade["part"] == "pumpfun":
+                decided = trade["decided_at"]
+                trade["pumpfun_stale"] = bool(pump_stale(prices, pumpfun.newest_launch(store, decided), decided))
+    return _summary(book, prices, now, planned[i:],
+                    pumpfun.newest_launch(store, now) if store is not None else None)
 
 
 def accounts(store: Store, now: datetime | None = None) -> dict[str, dict[str, Any]]:
@@ -426,7 +505,8 @@ def accounts(store: Store, now: datetime | None = None) -> dict[str, dict[str, A
             "trend": account(store, now, trend=True, prices=prices)}
 
 
-def _summary(book: _Book, prices: Prices, now: datetime, pending: list[tuple[datetime, str]]) -> dict[str, Any]:
+def _summary(book: _Book, prices: Prices, now: datetime, pending: list[tuple[datetime, str]],
+             newest_launch: datetime | None) -> dict[str, Any]:
     latest = prices.latest(now)
     valued_at, books = latest if latest else (None, None)
     index = prices.pump(valued_at) if valued_at else 1.0
@@ -451,6 +531,9 @@ def _summary(book: _Book, prices: Prices, now: datetime, pending: list[tuple[dat
             "weight": PUMPFUN, "cost": book.pump.cost, "sol_price": sol_price,
             "result": pump_value - book.pump.cost if book.pump.units else None,
             "result_pct": pump_value / book.pump.cost - 1 if book.pump.units and book.pump.cost else None}
+    reasons = pump_stale(prices, newest_launch, now)
+    pump.update(stale=bool(reasons), stale_reasons=reasons, can_trade=prices.pump_trading(now),
+                newest_launch=newest_launch)
     parts = []
     for key, name in PARTS.items():
         value = pump_value if key == "pumpfun" else sum(c["value"] for c in coins if c["part"] == key)
@@ -471,6 +554,13 @@ def _summary(book: _Book, prices: Prices, now: datetime, pending: list[tuple[dat
 def mid_price(book: tuple[float, float]) -> float:
     """The middle of the best bid and ask."""
     return (book[0] + book[1]) / 2
+
+
+def _worth_sending(nok: float, book: tuple[float, float]) -> bool:
+    """Whether ``nok`` buys enough SOL at Firi's best ask (``book``), fee paid, that sending it to the pump.fun
+    part's wallet costs at most ``WITHDRAWAL_SHARE`` of it: from 1 SOL."""
+    sol = nok / (book[1] * (1 + FEE))
+    return SOL_WITHDRAWAL <= WITHDRAWAL_SHARE * sol
 
 
 def _aware(dt: datetime | None) -> datetime | None:

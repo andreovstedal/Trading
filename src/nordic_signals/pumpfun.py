@@ -51,6 +51,10 @@ stopped. Each measured token's first price at or below half (``CLIFF``) is still
 ``snapshot`` records the main account's value after every collector run, for the chart, and ``histories``
 gives each position's result over time.
 
+An account whose cash is below one stake with nothing open can never buy again (``can_trade``): nothing adds cash.
+The main account reached that state on 1 December 2026. Discovery can stop too (``newest_launch``). The pump.fun
+page and the Krypto page, whose pump.fun part follows the main account, flag both; the Data page flags discovery.
+
 ``patterns`` splits the measured tokens into quarters by each feature seen at scoring (market value,
 trades, the creator wallet's activity, ...) and shows how often each quarter collapsed and what it
 returned: where to look for the next rule. It does the same for the hype a token showed (``HYPE``): the
@@ -94,6 +98,7 @@ HORIZONS = (("price_1h", "peak_1h", "1 time"), ("price_6h", "peak_6h", "6 timer"
 
 PAPER_START = 10.0  # SOL in the fake-money account
 PAPER_STAKE = 0.1  # SOL into every token that passes
+STALE_AFTER = timedelta(hours=6)  # no newer launch found: discovery has stopped (pump.fun launches every few seconds)
 PAPER_HOLD = timedelta(hours=24)
 CLIFF = 0.5  # the stup line, recorded for the log: the first price seen at or below half the buy price
 TAKE_PROFIT = 1.0  # the main account: sold once a position is up 100 % after fees, worth twice its cost ...
@@ -329,6 +334,27 @@ def paper(store: Store, *, take_profit: bool = False, trail: bool = False) -> di
         "skipped": skipped,
         "bins": _bins([c["result"] for c in closed]),
     }
+
+
+def can_trade(cash: float, open_positions: int) -> bool:
+    """Whether a fake account can still buy: cash for one more stake (``paper`` skips a token below it), or an open
+    position whose sale brings cash back. Below the stake with nothing open, nothing ever adds cash again."""
+    return cash >= PAPER_STAKE - 1e-9 or open_positions > 0
+
+
+def newest_launch(store: Store, at: datetime | None = None) -> datetime | None:
+    """When the newest launch discovery has found was created, of those created by ``at``.
+
+    The launch time rather than ``discovered_at``: it is indexed, so the Data page and /api/status can ask on every
+    view, and it is at most a run's few minutes earlier."""
+    t = store.table("pf_tokens")
+    stmt = select(func.max(t.c.created_at))
+    return _aware(store.scalar(stmt if at is None else stmt.where(t.c.created_at <= at)))
+
+
+def discovery_stale(newest: datetime | None, now: datetime) -> bool:
+    """No launch found for longer than STALE_AFTER (or none at all): discovery has stopped."""
+    return newest is None or now - newest > STALE_AFTER
 
 
 def _last_seen(r: dict[str, Any]) -> float:

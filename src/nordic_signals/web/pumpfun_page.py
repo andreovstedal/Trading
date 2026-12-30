@@ -86,8 +86,13 @@ def context(store: Store, periode: str, cache: Cache, now: datetime | None = Non
     tape = p["open"][:TAPE_MAX]
     ranked = sorted(p["open"], key=lambda o: o["result"], reverse=True)
     movers = {"best": ranked[:MOVERS], "worst": ranked[::-1][:MOVERS]} if len(ranked) > MOVERS else None
+    newest = pumpfun.newest_launch(store)
     return {
         "version": version, "updated": updated, "fresh": fresh, "now": now,
+        # What has stopped, so the page does not look healthy: discovery (once it has found something), and the
+        # main account, which the Krypto account's pump.fun part follows, once it can no longer buy.
+        "newest_launch": newest, "discovery_stale": newest is not None and pumpfun.discovery_stale(newest, now),
+        "stuck": p["started_at"] is not None and not pumpfun.can_trade(p["cash"], len(p["open"])),
         "paper": p, "hold": books["hold"], "trailing": books["trailing"], "closed": closed, "cards": CARDS,
         "movers": movers, "trail": pumpfun.TRAIL,
         "tape": tape * math.ceil(TAPE_FILL / len(tape)) if tape else [],

@@ -9,7 +9,7 @@ import httpx
 import pytest
 from sqlalchemy import func, select
 
-from nordic_signals import crypto
+from nordic_signals import crypto, pumpfun
 from nordic_signals.collectors.crypto import CryptoCollector
 from nordic_signals.web import app as web
 from nordic_signals.web import crypto_page
@@ -54,6 +54,26 @@ def pump(store, *points, version="pf3", account="take_profit_100_c"):
             {"at": at, "cash": equity, "positions": 0.0, "equity": equity, "open_positions": 0,
              "screen_version": v, "account": account}
             for at, equity, v in ((p[0], p[1], p[2] if len(p) > 2 else version) for p in points)])
+
+
+def followed(store, *readings):
+    """Readings of the followed pump.fun account: (at, value, cash, open positions), all in SOL."""
+    with store.engine.begin() as conn:
+        conn.execute(store.table("pf_equity").insert(), [
+            {"at": at, "cash": cash, "positions": equity - cash, "equity": equity, "open_positions": n,
+             "screen_version": "pf3", "account": "take_profit_100_c"} for at, equity, cash, n in readings])
+
+
+def launch(store, created):
+    """A launch found by the pump.fun collector."""
+    with store.engine.begin() as conn:
+        conn.execute(store.table("pf_tokens").insert().values(
+            mint=f"m{created.timestamp()}", created_at=created, discovered_at=created, sampled=False, status="skipped",
+            misses=0))
+
+
+def first_of(year, month):
+    return datetime(year, month, 1, 0, 5, tzinfo=timezone.utc)  # the first prices after the month's decision
 
 
 def trades(account, since=None):
@@ -273,7 +293,7 @@ def test_sol_is_sent_to_the_wallet_only_if_sending_it_is_a_small_share(nok):
 def test_the_pump_fun_index_carries_on_across_versions(store):
     pump(store, (T0, 10.0), (T0 + timedelta(hours=1), 12.0),
          (T0 + timedelta(hours=2), 10.0, "pf4"), (T0 + timedelta(hours=3), 5.0, "pf4"))
-    times, index = crypto._pump_index(store, T0 - timedelta(days=1))
+    times, index, _ = crypto._pump_index(store, T0 - timedelta(days=1))
     assert index == pytest.approx([1.0, 1.2, 1.2, 0.6]) and times[-1] == T0 + timedelta(hours=3)
 
 
@@ -283,7 +303,7 @@ def test_a_new_name_carries_on_from_the_old_names_usual_level_not_a_flipped_last
     pump(store, *[(start + timedelta(minutes=5 * i), 1.0) for i in range(11)], (start + timedelta(minutes=55), 0.2),
          account="take_profit_100")
     pump(store, *[(start + timedelta(hours=1, minutes=5 * i), e) for i, e in enumerate((3.0, 3.3))])
-    _, index = crypto._pump_index(store, start)
+    _, index, _ = crypto._pump_index(store, start)
     assert index[11] == pytest.approx(0.2) and index[12:] == pytest.approx([1.0, 1.1])
 
 
@@ -293,8 +313,167 @@ def test_a_later_change_carries_the_last_level_and_a_replaced_name_never_counts_
     pump(store, (start, 1.0), (start + timedelta(minutes=5), 1.4), account="take_profit_100_b")  # one 5x position
     pump(store, (start + timedelta(minutes=10), 2.0), (start + timedelta(minutes=20), 2.2))
     pump(store, (start + timedelta(minutes=15), 0.3), account="take_profit_100_b")  # the old code still running
-    _, index = crypto._pump_index(store, start)
+    _, index, _ = crypto._pump_index(store, start)
     assert index == pytest.approx([1.0, 1.4, 1.4, 1.54])
+
+
+# A pump.fun part whose account cannot trade
+
+PAID_BY_THE_COINS = [("sell", "BTC"), ("sell", "ETH"), ("sell", "XRP"), ("sell", "ADA"), ("sell", "SOL"),
+                     ("buy", "pump.fun")]
+
+
+def test_a_top_up_decided_before_2027_is_bought_even_if_the_account_cannot_trade(store):
+    """Months before the pause replay as they were, even for an account that cannot buy at the decision, as on
+    1 November 2026 under the old replay (on 1 December the account still had one near-worthless position open at
+    the decision, and froze at 07:11 that day)."""
+    rising(store, date(2026, 10, 5))
+    followed(store, (T0 - timedelta(hours=1), 10.0, 10.0, 0),
+             (datetime(2026, 11, 30, 12, tzinfo=timezone.utc), 5.0, 0.05, 0))  # halved, and below one stake for good
+    for at in (T0 + timedelta(minutes=5), first_of(2026, 11), first_of(2026, 12)):
+        quotes(store, at, mids())
+
+    a = crypto.account(store, first_of(2026, 12) + timedelta(hours=1), trend=False)
+
+    assert crypto.PUMP_PAUSE_FROM == datetime(2027, 1, 1, tzinfo=timezone.utc)
+    assert trades(a, since=first_of(2026, 12)) == PAID_BY_THE_COINS
+    assert "note" not in a["checks"][-1] and a["pumpfun"]["share"] == pytest.approx(0.2, abs=0.003)
+    assert a["trades"][-1]["pumpfun_stale"] is True and a["pumpfun"]["stale"] is True
+
+
+def test_from_2027_the_month_skips_the_top_up_while_the_account_cannot_trade_and_tops_up_once_it_can(store):
+    rising(store, date(2026, 10, 5))
+    followed(store, (T0 - timedelta(hours=1), 10.0, 10.0, 0),
+             (datetime(2026, 12, 31, 12, tzinfo=timezone.utc), 5.0, 0.05, 0))
+    jan, feb = first_of(2027, 1), first_of(2027, 2)
+    for at in (T0 + timedelta(minutes=5), first_of(2026, 11), first_of(2026, 12), jan):
+        quotes(store, at, mids())
+
+    a = crypto.account(store, jan + timedelta(hours=1), trend=False)
+
+    # The pump.fun part has halved to about 11 %, more than a fifth under its 20 %: the coins above their share would
+    # have paid for its top-up. Nothing is bought for it and no coin is sold, so the coins keep the money.
+    check = a["checks"][-1]
+    assert check["kind"] == "month" and check["trades"] == 0 and trades(a, since=jan) == []
+    assert a["pumpfun"]["share"] < 0.16 and a["cash"] == pytest.approx(0, abs=1e-6)
+    assert check["pumpfun_held_back"] == pytest.approx(0.2 * check["value"] - a["pumpfun"]["value"], rel=1e-9)
+    assert check["note"].startswith("pump.fun-delen fikk ikke påfyll på ") and "hadde 0,050 SOL" in check["note"]
+    assert check["note"].endswith("Pengene ble der de var.")
+
+    followed(store, (datetime(2027, 1, 20, tzinfo=timezone.utc), 5.0, 0.05, 1))  # it bought again: one position open
+    quotes(store, feb, mids())
+    a = crypto.account(store, feb + timedelta(hours=1), trend=False)
+
+    assert trades(a, since=feb) == PAID_BY_THE_COINS and "note" not in a["checks"][-1]
+    assert a["pumpfun"]["share"] == pytest.approx(0.2, abs=0.003)
+    assert [c["decided_at"].month for c in a["checks"] if c.get("note")] == [1]  # January's skip stays in the log
+
+
+def test_while_the_top_up_is_skipped_the_trend_rules_spare_money_stays_in_kroner(store):
+    btc = [100.0 + i for i in range(240)]
+    btc[-21:] = [50.0] * 21  # under its average from 11 October: sold on the 12th, and still out in January
+    closes(store, "BTC-USD", date(2026, 10, 31), btc)
+    rising(store, date(2026, 10, 31), coins=crypto.COINS[1:])
+    followed(store, (T0 - timedelta(hours=1), 0.05, 0.05, 0))  # never able to buy, so the index stays at 1
+    jan = first_of(2027, 1)
+    for at in (T0 + timedelta(minutes=5), datetime(2026, 10, 12, 0, 5, tzinfo=timezone.utc), first_of(2026, 11),
+               first_of(2026, 12)):
+        quotes(store, at, mids())
+    quotes(store, jan, mids(ETH=15_000.0, XRP=8.4, ADA=1.5, SOL=600.0))  # all but Bitcoin down 40 %
+
+    a = crypto.account(store, jan + timedelta(hours=1))
+
+    # Bitcoin's kroner are more than a fifth over their quarter: what is over goes to the coins below their share,
+    # as before (test_money_left_over_goes_to_the_coins_then_the_pump_fun_part), but what was left for the pump.fun
+    # part, within its band and below its share, stays in kroner.
+    assert trades(a, since=jan) == [("buy", "ETH"), ("buy", "XRP"), ("buy", "ADA"), ("buy", "SOL")]
+    check = a["checks"][-1]
+    assert check["pumpfun_held_back"] > crypto.MIN_TRADE and check["note"].endswith("Pengene ble der de var.")
+    assert a["cash"] == pytest.approx(0.25 * check["value"] + check["pumpfun_held_back"], rel=0.01)
+
+
+@pytest.mark.parametrize("xrp, pump_nok, noted", [(12_500, 19_300, False), (14_000, 17_800, True)])
+def test_a_skipped_top_up_is_noted_only_if_the_month_would_have_bought_it(xrp, pump_nok, noted):
+    """SOL is sent to the wallet only for at least 1 SOL (``WITHDRAWAL_SHARE``), about 1 015 NOK here: a smaller
+    top-up is not bought even while the account can trade, so skipping it holds nothing back."""
+    jan = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    prices, books = mids(), {m: (p * (1 - SPREAD / 2), p * (1 + SPREAD / 2)) for m, p in mids().items()}
+    # XRP is more than a fifth over its 10 000 NOK and pays for the coins below their share, all within their band;
+    # what is left, 700 or 2 200 NOK, would top up the pump.fun part, within its band below 20 000.
+    held = {"BTC": 24_200, "ETH": 25_000, "XRP": xrp, "ADA": 9_500, "SOL": 9_500}  # NOK, the account 100 000
+    books_after = {}
+    for state in ((1.0, 1), (0.05, 0)):  # the followed account can trade; it cannot
+        book = crypto._Book(trend=False)
+        book.cash = 0.0
+        for c in crypto.COINS:
+            book.coins[c.symbol] = crypto.Holding(held[c.symbol] / prices[c.market], held[c.symbol])
+        book.pump = crypto.Holding(pump_nok / prices["SOLNOK"], pump_nok)  # SOL at an index of 1
+        book.wanted = dict.fromkeys(crypto.COIN, True)
+        book.decide(jan, "month", jan + timedelta(minutes=5), books,
+                    crypto.Prices([], {}, [jan - timedelta(hours=1)], [1.0], [state]))
+        books_after[state] = book
+    trading, paused = books_after[(1.0, 1)], books_after[(0.05, 0)]
+
+    coins = [(t["side"], t["asset"]) for t in trading.trades if t["part"] != "pumpfun"]
+    assert coins == [("sell", "XRP"), ("buy", "BTC"), ("buy", "ADA"), ("buy", "SOL")]
+    assert [(t["side"], t["asset"]) for t in paused.trades] == coins
+    assert (("buy", "pump.fun") in [(t["side"], t["asset"]) for t in trading.trades]) is noted
+    check = paused.checks[-1]
+    assert ("note" in check) is noted and ("pumpfun_held_back" in check) is noted
+    if noted:  # what the account that can trade spent on pump.fun stays in cash
+        (bought,) = [t for t in trading.trades if t["part"] == "pumpfun"]
+        assert check["pumpfun_held_back"] == pytest.approx(2_200)
+        assert paused.cash == pytest.approx(trading.cash - bought["cash"])
+
+
+def test_without_a_store_the_replay_runs_on_the_prices_given(store):
+    """``research/b3_crypto/crosscheck.py`` replays the account on its own closes, with no store: only the display's
+    discovery lookups read one, and the money comes out the same."""
+    days = [date(2026, 10, 5) - timedelta(days=i) for i in range(240)][::-1]
+    history = {c.symbol: (days, [100.0 + i for i in range(240)]) for c in crypto.COINS}
+    books = {m: (p * (1 - SPREAD / 2), p * (1 + SPREAD / 2)) for m, p in mids().items()}
+    runs = [(T0 + timedelta(minutes=5), books), (first_of(2026, 11), books)]
+    now = first_of(2026, 11) + timedelta(hours=1)
+
+    a = crypto.account(None, now, trend=False, prices=crypto.Prices(runs, history))
+
+    assert ("buy", "pump.fun") in trades(a) and a["trades"][-1]["pumpfun_stale"] is None
+    assert a["equity"] == pytest.approx(
+        crypto.account(store, now, trend=False, prices=crypto.Prices(runs, history))["equity"], rel=1e-12)
+    assert a["equity"] == pytest.approx(crypto.START * 0.99, rel=0.01)
+
+
+def test_why_the_pump_fun_part_stands_still():
+    prices = crypto.Prices([], {}, [T0, T0 + timedelta(hours=1)], [1.0, 0.5], [(10.0, 0), (0.05, 0)])
+    assert prices.pump_trading(T0 - timedelta(minutes=1)) is None and prices.pump_trading(T0) is True
+    assert crypto.pump_stale(prices, T0, T0 + timedelta(minutes=30)) == []  # it can trade; a launch 30 minutes ago
+
+    (stuck,) = crypto.pump_stale(prices, T0 + timedelta(hours=1), T0 + timedelta(hours=2))
+    assert stuck == ("Kontoen den følger på pump.fun-siden har 0,050 SOL, mindre enn innsatsen på 0,1 SOL, og ingen "
+                     "åpne posisjoner, så den kan ikke kjøpe flere tokens. Delen er bare SOL nå.")
+    _, quiet = crypto.pump_stale(prices, T0, T0 + pumpfun.STALE_AFTER + timedelta(minutes=1))
+    assert quiet == ("pump.fun-siden har ikke funnet nye lanseringer siden 6. okt. 2026, 02:00, så hovedkontoen der "
+                     "får ingen nye tokens å kjøpe.")
+    assert crypto.pump_stale(prices, None, T0) == ["pump.fun-siden har ikke funnet noen lanseringer ennå, så "
+                                                   "hovedkontoen der får ingen nye tokens å kjøpe."]
+
+
+def test_a_dead_pump_fun_account_is_neither_bought_nor_sold_and_breaks_nothing(store):
+    """An account worth nothing makes the index 0 for good, and the purchase and the sale divide by it."""
+    rising(store, date(2026, 10, 6))
+    followed(store, (T0 - timedelta(hours=2), 10.0, 10.0, 0), (T0 - timedelta(hours=1), 0.0, 0.0, 0))
+    quotes(store, T0 + timedelta(minutes=5), mids())
+    quotes(store, T0 + timedelta(hours=25), mids())
+
+    ctx = crypto_page.context(store, "alt", T0 + timedelta(hours=25, minutes=5))
+
+    assert ("buy", "pump.fun") not in trades(ctx["a"]) and ctx["a"]["cash"] == pytest.approx(20_000)
+    card = next(c for c in ctx["cards"] if c["symbol"] == "pump.fun")
+    assert card["day"] is None and card["since_start"] is None and ctx["a"]["pumpfun"]["stale"] is True
+    book = crypto._Book(trend=False)
+    book.pump.units = 10.0
+    books = {m: (p * (1 - SPREAD / 2), p * (1 + SPREAD / 2)) for m, p in mids().items()}
+    assert book._sell_part(None, 5_000.0, False, books, 0.0, T0, T0, "month", "Salg") == 0.0 and book.trades == []
 
 
 # Collecting the prices
@@ -444,6 +623,71 @@ def test_the_page_and_its_log(store, db_url, monkeypatch):
     assert data["meta"]["rules"]["main_account"].startswith("hold")
     assert len(data["trend"]["trades"]) == 6 and len(data["trend"]["equity"]) == 2
     assert data["meta"]["fees"]["trade"] == crypto.FEE and data["trend"]["checks"][0]["views"]["BTC"]["above"] is True
+
+
+def test_the_page_and_its_log_mark_a_pump_fun_part_that_stands_still(store, db_url, monkeypatch):
+    rising(store, date(2026, 10, 5))
+    launch(store, T0 - timedelta(minutes=20))
+    followed(store, (T0 - timedelta(hours=1), 10.0, 10.0, 0), (T0 + timedelta(minutes=30), 0.05, 0.05, 0))
+    quotes(store, T0 + timedelta(minutes=5), mids())
+    quotes(store, T0 + timedelta(hours=1), mids())
+    with page_client(db_url, monkeypatch, T0 + timedelta(minutes=70)) as client:
+        page = client.get("/krypto").text
+        spreadsheet = client.get("/krypto/export.csv")
+        everything = client.get("/krypto/export.json").json()
+
+    assert 'id="pump-stale"' in page and "<strong>pump.fun-delen står stille.</strong>" in page
+    assert page.count(">står stille</span>") == 1 and "<strong>står stille</strong> ·" in page
+    assert "har 0,050 SOL, mindre enn innsatsen på 0,1 SOL" in page and "har ikke funnet" not in page
+    assert "samme andel i\n    begge og verdsettes med samme indeks" in page and "samme pump.fun-del" not in page
+    assert "Fra 1. jan. 2027 får pump.fun-delen ikke påfyll" in page
+    pump = everything["hold"]["summary"]["pumpfun"]
+    assert pump["stale"] is True and pump["can_trade"] is False and len(pump["stale_reasons"]) == 1
+    assert pump["newest_launch"] == (T0 - timedelta(minutes=20)).isoformat()
+    assert everything["trend"]["summary"]["pumpfun"]["stale"] is True
+    assert everything["meta"]["rules"]["pump_pause_from"] == "2027-01-01T00:00:00+00:00"
+    assert everything["meta"]["pumpfun"]["stale_after_hours"] == 6
+    header, *rows = csv.reader(io.StringIO(spreadsheet.text.lstrip("\ufeff")), delimiter=";")
+    stood = {(r[0], r[5]): r[header.index("pump.fun-delen sto stille")] for r in rows}
+    # When the start bought it, the account could trade and a launch was 20 minutes old.
+    assert stood[("Kjøp og hold", "pump.fun")] == "nei" and stood[("Kjøp og hold", "BTC")] == ""
+
+
+@pytest.mark.parametrize("now, warned", [(datetime(2026, 11, 30, 10, tzinfo=timezone.utc), False),
+                                         (datetime(2026, 12, 30, 10, tzinfo=timezone.utc), True)])
+def test_the_page_says_a_part_that_cannot_trade_gets_no_top_up_from_2027(store, db_url, monkeypatch, now, warned):
+    """While the account cannot trade, the page warns of the next month's skipped top-up only once that month is
+    under the pause (1 January 2027): not before 1 December, but before 1 January."""
+    rising(store, date(2026, 10, 5))
+    followed(store, (T0 - timedelta(hours=1), 10.0, 10.0, 0),
+             (datetime(2026, 11, 20, 12, tzinfo=timezone.utc), 5.0, 0.057, 0))
+    for at in (T0 + timedelta(minutes=5), first_of(2026, 11), first_of(2026, 12), now - timedelta(hours=1)):
+        quotes(store, at, mids())
+    with page_client(db_url, monkeypatch, now) as client:
+        page = client.get("/krypto").text
+
+    assert "<strong>pump.fun-delen står stille.</strong>" in page and "har 0,057 SOL" in page
+    assert ("Så lenge kontoen ikke kan handle, får delen ikke påfyll ved månedsskiftet." in page) is warned
+
+
+def test_the_page_and_its_log_show_a_skipped_top_up(store, db_url, monkeypatch):
+    rising(store, date(2026, 10, 5))
+    followed(store, (T0 - timedelta(hours=1), 10.0, 10.0, 0),
+             (datetime(2026, 12, 31, 12, tzinfo=timezone.utc), 5.0, 0.05, 0))
+    jan = first_of(2027, 1)
+    for at in (T0 + timedelta(minutes=5), first_of(2026, 11), first_of(2026, 12), jan):
+        quotes(store, at, mids())
+    with page_client(db_url, monkeypatch, jan + timedelta(hours=1)) as client:
+        page = client.get("/krypto").text
+        everything = client.get("/krypto/export.json").json()
+
+    # Under Sjekkene, each account's latest skip with its note; in the trend rule's table, the check marked.
+    for label in ("Kjøp og hold", "Trendregelen"):
+        assert f"{label}, månedsskifte 1. jan. 2027, 01:05:</strong> pump.fun-delen fikk ikke påfyll på " in page
+    assert page.count("pump.fun-delen fikk ikke påfyll</div>") == 1
+    for name in ("hold", "trend"):
+        check = everything[name]["checks"][-1]
+        assert check["note"].startswith("pump.fun-delen fikk ikke påfyll på ") and check["pumpfun_held_back"] > 0
 
 
 def test_the_version_changes_with_new_prices(store):

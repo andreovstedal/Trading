@@ -35,7 +35,9 @@
     <tbody>
     {% for s in statuses %}
       <tr>
-        <td>{{ s.source }}<div class="small muted">{{ s.purpose }}</div></td>
+        <td>{{ s.source }}<div class="small muted">{{ s.purpose }}</div>
+          {%- if s.newest_launch is defined %}<div class="small muted">Nyeste lansering funnet: {{ s.newest_launch | when }}</div>{% endif %}
+          {%- if s.stale %}<div class="small"><span class="status failed">⚠ Utdatert:</span> {{ s.stale }}</div>{% endif %}</td>
         <td class="num nowrap">{{ s.last_ok | when }}<div class="small muted">{{ s.last_ok | ago }}</div></td>
         <td>{% set state = s.state or "never" %}{% include "_state.html" %}</td>
         <td class="small">{% if s.error %}<span class="muted">{{ s.error }}</span>{% elif s.summary and s.summary.tables is defined %}

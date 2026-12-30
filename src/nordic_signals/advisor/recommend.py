@@ -11,9 +11,10 @@ from typing import Any
 from sqlalchemy import func, insert, select
 
 from ..store import Store, utcnow
+from . import coverage
 from .allocation import SHORT_HORIZON_DAYS, Policy, allocate_long, short_sleeve
 from .features import build_features
-from .scoring import MODEL_VERSION, PARAMS, score_stocks
+from .scoring import MODEL_VERSION, PARAMS, Scored, score_stocks
 
 log = logging.getLogger(__name__)
 
@@ -60,12 +61,24 @@ def run(store: Store, rec_id: int, *, refresh: Callable[[], dict[str, Any]] | No
             "cash": policy.account_value - invested - traded_short,
             "fx": fx,
             "notes": long_notes + short_notes,
+            "coverage": _coverage(store, scored, asof),
         }
         _update(store, rec_id, status="done", finished_at=utcnow(), summary=summary,
                 data_cutoff=data_cutoff(store), refresh=refreshed)
     except Exception as exc:
         log.exception("recommendation %s failed", rec_id)
         _update(store, rec_id, status="failed", finished_at=utcnow(), error=f"{type(exc).__name__}: {exc}")
+
+
+def _coverage(store: Store, scored: list[Scored], asof: datetime) -> dict[str, Any] | None:
+    """Per country, the share of the eligible stocks with each theme and whether it counted, and the price history
+    of those without a volatility, so a theme left out for want of data is on record (``coverage``). A record, not
+    part of the advice: if it fails, the recommendation is made without it and the error logged."""
+    try:
+        return _jsonable(coverage.describe(scored, coverage.history(store, scored, asof)))
+    except Exception:
+        log.exception("the theme coverage of a recommendation failed")
+        return None
 
 
 def load_fx(store: Store, asof: datetime) -> dict[str, float]:

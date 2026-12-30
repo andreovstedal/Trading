@@ -2,6 +2,7 @@
 
 import csv
 import io
+import json
 import math
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -72,8 +73,24 @@ def test_market_hours_and_holidays():
     assert paper.market_status("NO", oslo(FRI, 20))["next_open"] == oslo(NEXT_MON, 9)  # over the weekend
     assert paper.trading_hours("NO", date(2026, 12, 24)) is None  # Christmas Eve
     assert paper.trading_hours("SE", date(2026, 10, 30))[1] == oslo(date(2026, 10, 30), 13)  # a half day
+    # Oslo's half day closes at 13:10 (Euronext's 2027 calendar). Stockholm traded all of 23 December 2026, though
+    # Yahoo's intraday bars stop at 13:00: Nordnet's closes that evening are the daily bars', not the 13:00 prices.
+    assert paper.trading_hours("NO", date(2027, 3, 24))[1] == oslo(date(2027, 3, 24), 13, 10)
+    assert paper.trading_hours("SE", date(2026, 12, 23))[1] == oslo(date(2026, 12, 23), 17, 30)
     assert paper.market_days("NO", date(2026, 12, 23), date(2027, 1, 4)) == [
         date(2026, 12, 28), date(2026, 12, 29), date(2026, 12, 30), date(2027, 1, 4)]
+
+
+def test_the_market_calendar_has_next_years_dates_from_october():
+    """``MARKETS`` lists each year's holidays by hand. A year without them would count its holidays as trading days:
+    in an order's 5 days before it lapses, a short-term position's holding period, and the yardstick, which leaves
+    out a 'trading' day without an index price. Euronext and Nasdaq publish the next year's calendar in the autumn,
+    so from 1 October this fails until next year's dates are in."""
+    today = datetime.now(NORDIC_TZ).date()
+    years = {today.year} | ({today.year + 1} if today >= date(today.year, 10, 1) else set())
+    for market in paper.MARKETS.values():
+        for year in sorted(years):
+            assert any(d.year == year for d in market.holidays), f"{market.name}: add {year}'s dates to MARKETS"
 
 
 def test_orders_fill_at_the_next_opening_with_nordnets_fees(store):
@@ -200,6 +217,63 @@ def test_the_yardstick_holds_stockholm_in_kroner_and_waits_for_missing_days(stor
     assert y["equity"] == pytest.approx(paper.START * (1 + held * (2100 * 0.96 / (2000 * 0.95) - 1) / equity))
 
 
+@pytest.mark.parametrize("missing", ["^OMXSBGI", "OSEBX.OL"])
+def test_a_missing_index_day_keeps_the_other_markets_move(store, missing):
+    """Yahoo's ^OMXSBGI had no bar for 26 November 2026 (US Thanksgiving), though Stockholm traded: the day is left
+    out, and the next day measures both markets from Tuesday's close, the last one the yardstick was valued at. Before,
+    the market with a Wednesday bar counted from it, and its move on Wednesday was lost."""
+    rates = {MON: 0.95, TUE: 0.95, WED: 0.96, THU: 0.96}
+    for day in (MON, TUE, WED, THU):
+        snapshot(store, 1, day, 100, 100)
+        snapshot(store, 2, day, 50, 50, country="SE")
+        sek_rate(store, day, rates[day])
+    order(store, MON, 1, "buy", 2_000)  # 200 000 NOK in Oslo
+    order(store, MON, 2, "buy", 4_000, country="SE", currency="SEK")  # 190 000 NOK in Stockholm
+    levels = {"OSEBX.OL": {MON: 1000, TUE: 1000, WED: 1050, THU: 1050},  # +5 % on Wednesday
+              "^OMXSBGI": {MON: 2000, TUE: 2000, WED: 2100, THU: 2100}}
+    for symbol, by_day in levels.items():
+        for day, level in by_day.items():
+            if (symbol, day) != (missing, WED):
+                index_bar(store, symbol, day, level, level)
+
+    a = paper.account(store)
+
+    y = a["yardstick"]
+    assert [d for d, _ in y["history"]] == [TUE, THU]
+    oslo_move, stockholm_move = 1050 / 1000 - 1, 2100 * 0.96 / (2000 * 0.95) - 1  # Tuesday's close to Thursday's
+    gain = 2_000 * 100 * oslo_move + 4_000 * 50 * 0.95 * stockholm_move
+    assert y["equity"] == pytest.approx(y["history"][0][1] * (1 + gain / a["history"][0][1]))
+
+
+@pytest.mark.parametrize("missing", ["^OMXSBGI", "OSEBX.OL"])
+def test_a_missing_index_on_the_first_day_keeps_the_other_markets_move(store, missing):
+    """The same on an account's first day of trading, before any close the yardstick was valued at: the evening of
+    its first decision is the last close, so its trades count as made then, and the market with a bar that day keeps
+    its move. Before, that market counted from its own bar on the left-out day, and lost the day's move."""
+    rates = {MON: 0.95, TUE: 0.95, WED: 0.96}
+    for day in (MON, TUE, WED):
+        snapshot(store, 1, day, 100, 100)
+        snapshot(store, 2, day, 50, 50, country="SE")
+        sek_rate(store, day, rates[day])
+    order(store, MON, 1, "buy", 2_000)  # Tuesday's opening, the first fill
+    order(store, MON, 2, "buy", 4_000, country="SE", currency="SEK")
+    levels = {"OSEBX.OL": {MON: (1000, 1000), TUE: (1000, 1050), WED: (1050, 1050)},  # +5 % on Tuesday
+              "^OMXSBGI": {MON: (2000, 2000), TUE: (2000, 2100), WED: (2100, 2100)}}
+    for symbol, by_day in levels.items():
+        for day, (opening, closing) in by_day.items():
+            if (symbol, day) != (missing, TUE):
+                index_bar(store, symbol, day, opening, closing)
+
+    a = paper.account(store)
+
+    y = a["yardstick"]
+    assert [d for d, _ in y["history"]] == [WED]
+    spent = {t["symbol"]: -t["cash"] for t in a["trades"]}  # shares, courtage and the currency exchange
+    oslo_move, stockholm_move = 1050 / 1000 - 1, 2100 * 0.96 / (2000 * 0.95) - 1  # Monday's close to Wednesday's
+    gain = spent["S1"] * oslo_move + spent["S2"] * stockholm_move
+    assert y["equity"] == pytest.approx(paper.START * (1 + gain / paper.START))
+
+
 def test_a_stale_mid_session_index_row_loses_to_the_bar_seen_last(store):
     """Yahoo sometimes answers for ^OMXSBGI from a New York feed that stamps today's bar at the last trade: that row
     keeps a mid-session level that no later fetch overwrites."""
@@ -281,6 +355,187 @@ def test_a_dividend_yahoo_moved_to_another_date_counts_once(store):
 
     (paid,) = paper.account(store)["dividends"]
     assert paid["day"] == THU and paid["nok"] == 200.0
+
+
+# Splits
+
+def split(store, symbol, ex_date, numerator, denominator, *, seen=None):
+    """A split as the Yahoo collector stores it: by default first seen by the nightly fetch on its ex-date."""
+    with store.engine.begin() as conn:
+        conn.execute(store.table("splits").insert().values(
+            symbol=symbol, ts=int(oslo(ex_date, 9).timestamp()), ex_date=ex_date, numerator=numerator,
+            denominator=denominator, first_seen_at=seen or oslo(ex_date, 22)))
+
+
+def fetched_bar(store, symbol, day, opening, closing, seen):
+    """Yahoo's daily bar as the fetch at ``seen`` last wrote it."""
+    with store.engine.begin() as conn:
+        conn.execute(store.table("price_bars").insert().values(
+            symbol=symbol, interval="1d", ts=int(oslo(day, 9).timestamp()), open=opening, close=closing,
+            last_seen_at=seen))
+
+
+def test_a_split_in_a_holding_books_no_loss_and_its_dividend_and_sale_count_every_share(store):
+    for day, (opening, closing) in ((MON, (100, 100)), (TUE, (100, 100)), (WED, (50, 50)), (THU, (50, 50)),
+                                    (FRI, (50, 52))):
+        snapshot(store, 1, day, opening, closing)  # 2:1 from Wednesday: Nordnet's prices as traded
+    order(store, MON, 1, "buy", 100)  # Tuesday's opening: 10 029 NOK with courtage
+    split(store, "S1.OL", WED, 2, 1)
+    with store.engine.begin() as conn:  # 1 NOK a share after the split
+        conn.execute(store.table("dividends").insert().values(
+            symbol="S1.OL", ts=int(oslo(THU, 9).timestamp()), ex_date=THU, amount=1.0, currency="NOK"))
+    order(store, THU, 1, "sell", 200)  # as the evening would order it: the 200 shares held
+
+    a = paper.account(store)
+
+    equity = {day: e for day, e, _ in a["history"]}
+    assert equity[TUE] == equity[WED] == pytest.approx(paper.START - 29)  # 200 shares at 50: nothing lost
+    (event,) = a["splits"]
+    assert (event["day"], event["shares_before"], event["shares"], event["nok"]) == (WED, 100, 200, 0.0)
+    (paid,) = a["dividends"]
+    assert (paid["shares"], paid["nok"]) == (200, 200.0)
+    _, sold = a["trades"]
+    assert (sold["day"], sold["shares"], sold["planned"], sold["price"]) == (FRI, 200, 200, 50)
+    assert sold["result"] == pytest.approx(10_000 - 29 - 10_029)  # the courtage, not half the position
+    assert a["equity"] == pytest.approx(paper.START - 58 + 200) and a["positions"] == []
+
+
+def test_a_reverse_split_pays_out_the_fraction_and_keeps_the_value_on_a_day_without_trades(store):
+    for day in (MON, TUE, WED, THU, FRI):
+        snapshot(store, 9, day, 100, 100)  # another holding, so Wednesday is a day of the account
+    for day, price in ((MON, 10), (TUE, 10), (THU, 100), (FRI, 101)):  # 1:10 from Wednesday, untraded that day
+        snapshot(store, 2, day, price, price)
+    for day, (opening, closing) in ((MON, (1000, 1000)), (TUE, (1000, 1000)), (WED, (1000, 1000)),
+                                    (THU, (1000, 1010)), (FRI, (1010, 1010))):
+        index_bar(store, "OSEBX.OL", day, opening, closing)
+    order(store, MON, 2, "buy", 1_234)  # 12 340 NOK at Tuesday's opening, 12 369 with courtage
+    order(store, MON, 9, "buy", 100)  # 10 029
+    split(store, "S2.OL", WED, 1, 10)
+    order(store, THU, 2, "sell", 123)
+
+    a = paper.account(store)
+
+    # 123.4 new shares: Nordnet holds 123, and pays the 0.4 out at the price on the new basis (Tuesday's 10 × 10).
+    (event,) = a["splits"]
+    assert (event["day"], event["shares_before"], event["shares"]) == (WED, 1_234, 123)
+    assert event["fraction"] == pytest.approx(0.4) and event["nok"] == pytest.approx(40.0)
+    equity = {day: e for day, e, _ in a["history"]}
+    assert equity[TUE] == pytest.approx(paper.START - 58)
+    assert equity[WED] == pytest.approx(paper.START - 58) and equity[THU] == pytest.approx(paper.START - 58)
+    # Thursday's index rise counts on what Wednesday's close held: 123 × 100 + 100 × 100 NOK.
+    y = dict(a["yardstick"]["history"])
+    assert y[THU] / y[WED] - 1 == pytest.approx(22_300 * 0.01 / equity[WED])
+    sold = a["trades"][-1]
+    assert (sold["day"], sold["shares"], sold["price"]) == (FRI, 123, 101)
+    assert sold["result"] == pytest.approx(123 * 101 - 29 - 12_369 * 123 / 123.4)  # the fraction took its cost
+
+
+def test_orders_decided_before_a_split_fill_on_its_basis(store):
+    for day in (MON, TUE):
+        snapshot(store, 1, day, 100, 100)
+        snapshot(store, 3, day, 200, 200)
+    snapshot(store, 1, WED, 50, 51)  # both 2:1 from Wednesday
+    snapshot(store, 3, WED, 100, 100)
+    for day, (opening, closing) in ((MON, (1000, 1000)), (TUE, (1000, 1000)), (WED, (1010, 1020))):
+        index_bar(store, "OSEBX.OL", day, opening, closing)
+    order(store, MON, 1, "buy", 100)  # 10 029 NOK at Tuesday's opening
+    order(store, TUE, 1, "sell", 100)  # the evening before the ex-date: the 100 shares held then
+    order(store, TUE, 3, "buy", 50)  # 10 000 NOK at Tuesday's price
+    split(store, "S1.OL", WED, 2, 1)
+    split(store, "S3.OL", WED, 2, 1)
+
+    a = paper.account(store)
+
+    _, sold, bought = a["trades"]
+    assert (sold["day"], sold["shares"], sold["planned"], sold["price"]) == (WED, 200, 200, 50)
+    assert sold["result"] == pytest.approx(10_000 - 29 - 10_029)
+    assert (bought["day"], bought["shares"], bought["planned"], bought["price"]) == (WED, 100, 100, 100)
+    # The yardstick: what was sold at Wednesday's opening was worth Tuesday's close, 200 × 50 NOK, and follows the
+    # index to that opening; the purchase follows it from there.
+    gain = 10_000 * (1010 / 1000 - 1) + 10_029 * (1020 / 1010 - 1)
+    assert dict(a["yardstick"]["history"])[WED] == pytest.approx(paper.START * (1 + gain / (paper.START - 29)))
+
+
+def test_the_export_calls_a_buy_filled_after_a_reverse_split_done_and_lists_the_split(store):
+    for day in (MON, TUE):
+        snapshot(store, 2, day, 10, 10)
+    for day in (WED, THU):
+        snapshot(store, 2, day, 100, 100)  # 1:10 from Wednesday
+    order(store, MON, 2, "buy", 100)  # 1 000 NOK at Tuesday's opening
+    order(store, TUE, 2, "buy", 1_234, sleeve="short")  # decided on Tuesday: 123 new shares at Wednesday's opening
+    split(store, "S2.OL", WED, 1, 10)
+
+    out = json.loads("".join(paper_page.export_json(store, oslo(THU, 22))))
+
+    first, second = sorted(out["orders"], key=lambda o: o["decided_on"])
+    assert (first["status"], first["note"]) == ("utført", None)
+    assert second["status"] == "bortfalt"  # the stock was already held
+    (event,) = out["splits"]
+    assert (event["shares_before"], event["shares"], event["ratio"]) == (100, 10, 0.1)
+
+
+def test_the_export_calls_a_buy_cut_after_a_split_partly_done_against_the_converted_plan(store):
+    for day in (MON, TUE):
+        snapshot(store, 2, day, 10, 10)
+    snapshot(store, 2, WED, 100, 100)  # 1:10 from Wednesday
+    order(store, TUE, 2, "buy", 1_234)  # 123 new shares at Wednesday's opening
+    split(store, "S2.OL", WED, 1, 10)
+
+    out = json.loads("".join(paper_page.export_json(store, oslo(WED, 22))))
+
+    (o,) = out["orders"]
+    (t,) = out["trades"]
+    assert (t["shares"], t["planned"]) == (123, 123)
+    assert (o["status"], o["note"]) == ("utført", None)  # not "123 av 1234 aksjer"
+
+
+def test_yahoo_prices_and_dividends_fetched_after_a_split_are_turned_back_into_prices_as_traded(store):
+    """Yahoo divides the prices before a split by its ratio once it knows of it; a fetch rewrites only its own range,
+    so the stored bars before an ex-date are a mix: each is on the basis of the fetch that last wrote it."""
+    snapshot(store, 1, MON, 100, 100)
+    fetched_bar(store, "S1.OL", TUE, 102, 104, oslo(TUE, 22))  # before the split was known: as traded
+    fetched_bar(store, "S1.OL", WED, 52, 53, oslo(THU, 22))  # rewritten by the fetch that stored the split
+    snapshot(store, 1, THU, None, 54)  # the ex-date, 2:1; Nordnet missed the opening
+    fetched_bar(store, "S1.OL", THU, 53, 54, oslo(THU, 22))
+    split(store, "S1.OL", THU, 2, 1, seen=oslo(THU, 22))
+    with store.engine.begin() as conn:  # 1 NOK a share, ex Wednesday, stored after the split as 0.5
+        conn.execute(store.table("dividends").insert().values(
+            symbol="S1.OL", ts=int(oslo(WED, 9).timestamp()), ex_date=WED, amount=0.5, currency="NOK",
+            last_seen_at=oslo(FRI, 22)))
+    order(store, MON, 1, "buy", 100)
+
+    stocks = {1: {"symbol": "S1", "country": "NO"}}
+    assert paper._prices(store, stocks, MON) == {1: {MON: (100, 100), TUE: (102, 104), WED: (104, 106),
+                                                     THU: (53, 54)}}
+    a = paper.account(store)
+    (bought,) = a["trades"]
+    assert (bought["day"], bought["price"]) == (TUE, 102)
+    equity = {day: e for day, e, _ in a["history"]}
+    cash = paper.START - 10_200 - 29
+    assert equity[WED] == pytest.approx(cash + 100 + 100 * 106) and equity[THU] == pytest.approx(cash + 100 + 200 * 54)
+    assert a["dividends"][0]["per_share"] == 1.0
+
+
+def test_a_signal_on_paper_counts_a_split_in_its_five_days(store):
+    from nordic_signals.advisor import paper_signals
+    days = paper.market_days("NO", FRI, date(2026, 10, 30))
+    for day, close in zip([FRI, *days[:5]], [100, 100, 100, 50, 51, 52.5], strict=True):  # 2:1 on the 3rd day
+        snapshot(store, 7, day, 100 if close == 100 else 50, close)
+    for day in [FRI, *days[:5]]:
+        index_bar(store, "OSEBX.OL", day, 1000, 1000)
+    split(store, "S7.OL", days[2], 2, 1)
+    with store.engine.begin() as conn:
+        conn.execute(store.table("dividends").insert().values(  # 0.5 NOK a share after the split: 1 NOK before
+            symbol="S7.OL", ts=int(oslo(days[3], 9).timestamp()), ex_date=days[3], amount=0.5, currency="NOK"))
+        conn.execute(store.table("paper_signals").insert().values(
+            account=FIRST.name, decided_on=FRI, decided_at=oslo(FRI, 22, 45), instrument_id=7,
+            signal_type="buyback_start", symbol="S7", name="Stock 7", country="NO", currency="NOK",
+            ref_price=100, fx_rate=1.0, bought=False))
+
+    (event,) = paper_signals.record(store, oslo(days[4], 19))["events"]
+
+    assert event["status"] == "ferdig" and (event["entry_day"], event["exit_day"]) == (NEXT_MON, days[4])
+    assert event["ret"] == pytest.approx(2 * 52.5 / 100 - 1 + 0.01) and event["dividend"] == pytest.approx(0.01)
 
 
 # The evening's decisions, with a stand-in for the advisor
@@ -564,8 +819,8 @@ def test_the_page_and_the_logs(store, make_client, monkeypatch):
     assert "Mot indeksene" in page and "poeng" in page and 'class="yardstick"' in page
     assert spreadsheet.headers["content-disposition"].startswith('attachment; filename="lekepenger-')
     data = log.json()
-    assert list(data) == ["meta", "days", "orders", "trades", "positions", "dividends", "equity", "signals",
-                          "finished_accounts"]
+    assert list(data) == ["meta", "days", "orders", "trades", "positions", "dividends", "splits", "equity",
+                          "signals", "finished_accounts"]
     assert data["meta"]["fees"]["courtage_min_nok"] == 29.0 and len(data["equity"]) == 2
     assert data["meta"]["provisional"] is False and data["equity"][-1]["provisional"] is False
     assert paper_page._provisional({"valued_on": THU}, oslo(THU, 11))  # Thursday at prices during the day
@@ -762,7 +1017,7 @@ def test_the_second_accounts_first_evening_runs_on_the_real_advisor(store):
     placed, notes = paper._plan(state, policy, tonight, True, SECOND.hold_rank)
 
     picks = {p.symbol: p for p in tonight.picks}
-    assert picks["GRW"].exclusion == "Ikke notert på regulert marked (ikke tillatt på ASK)"
+    assert picks["GRW"].exclusion.startswith("Ikke notert på regulert marked (ASK-filteret tar bare med")
     assert placed and {(o["side"], o["sleeve"]) for o in placed} == {("buy", "long")}
     assert {o["symbol"] for o in placed} <= {p.symbol for p in tonight.picks if p.eligible}
     assert tonight.signals  # BBB's buyback: no short-term order, whether or not it is also a long-term pick
@@ -794,3 +1049,116 @@ def test_the_signal_record_names_the_account_that_ordered_it_and_shows_a_spread_
     assert f"<td>{FIRST.name}</td>" in pages[2] and "<td>–</td>" in pages[2]  # who ordered it, if anyone
     assert "(± 0,40" not in pages[2] and "(± 0,40" in pages[10]
     assert "Signaler på papir" in pages[2]  # lekepenger-2 buys no short-term signals
+
+
+# The themes behind a rebalance (advisor.coverage), and the rebalance as if decided now
+
+def stored_lines(store, rec_id, volatility):
+    """A recommendation's stored lines: per country, four eligible stocks, ``volatility[country]`` of them with a
+    volatility; low volatility counts in a country when at least half have one, as in scoring."""
+    rows = []
+    for country, have in volatility.items():
+        counted = have >= 2
+        for k in range(4):
+            rows.append({"recommendation_id": rec_id, "instrument_id": 1000 * rec_id + 10 * len(rows) + k,
+                         "symbol": f"{country}{k}", "country": country, "eligible": True, "rank": len(rows) + 1,
+                         "themes": {"value": 0.5, "quality": 0.5, "momentum": 0.5,
+                                    "low_vol": 0.5 if counted and k < have else None},
+                         "features": {"volatility": 0.2 if k < have else None}})
+    with store.engine.begin() as conn:
+        conn.execute(store.table("scores").insert(), rows)
+
+
+def rebalance_day(store, day, rec_id):
+    with store.engine.begin() as conn:
+        conn.execute(store.table("paper_days").insert().values(
+            account=FIRST.name, decided_on=day, decided_at=oslo(day, 22, 45), rebalance=True, recommendation_id=rec_id,
+            equity=paper.START, cash=paper.START, orders=0, notes=[]))
+
+
+def test_a_rebalance_evening_notes_the_themes_and_what_changed_since_the_last_one(store):
+    """lekepenger-2's book was chosen on 2 Nov 2026 without low volatility in Sweden; the theme came back with the
+    price history, not with the stocks. The evening says so, and its orders are the same as without the notes."""
+    november = date(2026, 11, 2)
+    stored_lines(store, 7, {"NO": 2, "SE": 1})  # the last rebalance: Norway half covered, Sweden off
+    rebalance_day(store, MON, 7)
+    stored_lines(store, 8, {"NO": 4, "SE": 4})  # tonight: both fully covered
+    picks = [pick(100 + i, i + 1) for i in range(14)]
+    trading_day(store, november, [100])
+    summary = paper.decide(store, oslo(november, 22, 45),
+                           scanner=lambda _store, _policy, rebalance: paper.Scan(8 if rebalance else None, picks, []))
+
+    assert summary["rebalance"] and summary["recommendation_id"] == 8
+    assert [o["instrument_id"] for o in orders(store)] == [100 + i for i in range(12)]  # as before: ranks 1-12
+    themes, change = store.get("paper_days", account=FIRST.name, decided_on=november)["notes"][-2:]
+    assert themes == ("Temaene i rangeringen: I Norge (4 kvalifiserte aksjer) teller verdi, kvalitet, momentum og "
+                      "lav volatilitet, og 4 av 4 har volatilitet (100\u00a0%). I Sverige (4 kvalifiserte aksjer) "
+                      "teller verdi, kvalitet, momentum og lav volatilitet, og 4 av 4 har volatilitet (100\u00a0%).")
+    assert change.startswith(f"Siden forrige ombalansering {fmt_day(MON)} (anbefaling 7): Lav volatilitet teller nå "
+                             "i Sverige (100\u00a0% av de kvalifiserte aksjene har volatilitet), men var slått av der "
+                             "da (25\u00a0%). I Norge har 100\u00a0% av de kvalifiserte aksjene volatilitet nå, mot "
+                             "50\u00a0% da.")
+    assert change.endswith("en del av kveldens kjøp og salg kommer av dette.")
+
+
+def test_the_first_rebalance_only_notes_its_themes_and_other_evenings_none(store):
+    stored_lines(store, 8, {"NO": 4, "SE": 1})
+    picks = [pick(100 + i, i + 1) for i in range(3)]
+
+    def scanner(_store, _policy, rebalance):
+        return paper.Scan(8 if rebalance else None, picks, [])
+
+    trading_day(store, MON, [100])
+    first = paper.decide(store, oslo(MON, 22, 45), scanner=scanner)["notes"]
+    trading_day(store, TUE, [100])
+    second = paper.decide(store, oslo(TUE, 22, 45), scanner=scanner)["notes"]
+
+    (themes,) = [n for n in first if n.startswith("Temaene")]
+    assert themes.endswith("I Sverige (4 kvalifiserte aksjer) teller verdi, kvalitet og momentum; lav volatilitet er "
+                           "slått av, for bare 1 av 4 (25\u00a0%) har nok kurshistorikk til volatilitet, og det "
+                           "trengs minst 50\u00a0%.")
+    assert not any(n.startswith("Siden forrige") for n in first)
+    assert not any(n.startswith(("Temaene", "Siden forrige")) for n in second)  # not a rebalance evening
+
+
+def test_the_theme_notes_never_stop_the_evenings_orders(store, monkeypatch):
+    def broken(*_args, **_kwargs):
+        raise ValueError("bad JSON")
+    monkeypatch.setattr(paper.coverage, "stored", broken)
+    picks = [pick(100 + i, i + 1) for i in range(12)]
+    trading_day(store, MON, [100])
+
+    summary = paper.decide(store, oslo(MON, 22, 45), scanner=lambda *_: paper.Scan(8, picks, []))
+
+    assert summary["ok"] and summary["orders"] == 12 and not any("Temaene" in n for n in summary["notes"])
+
+
+def test_the_preview_plans_the_rebalance_as_decide_would_and_stores_nothing(store, monkeypatch):
+    """lekepenger-2's rebalance as if decided now, on the real advisor: the same orders as the planning of a
+    rebalance evening on scan's stored recommendation, without storing a recommendation, an order or an evening."""
+    from conftest import seed_universe
+    from sqlalchemy import func, select
+    now = seed_universe(store)
+    held = {"currency": "NOK", "country": "NO", "sleeve": "long", "signal_type": None, "held_days": 40,
+            "price": 100.0, "rate": 1.0}
+    state = {"equity": paper.START, "cash": paper.START - 60_000, "pending": [], "positions": [
+        {**held, "instrument_id": 1, "symbol": "AAA", "name": "AAA Corp", "shares": 300, "value": 30_000.0},
+        {**held, "instrument_id": 3, "symbol": "CCC", "name": "CCC Corp", "shares": 10_000, "value": 30_000.0},
+    ]}  # AAA is still near the top; CCC's price is now below 5 NOK
+    monkeypatch.setattr(paper, "account", lambda _store, _now=None, _version=None: state)
+
+    def counts():
+        return {t.name: store.scalar(select(func.count()).select_from(t)) for t in store.metadata.sorted_tables}
+    before = counts()
+    preview = paper.preview(store, now, SECOND)
+    assert counts() == before
+
+    policy = paper.Policy(account_value=paper.START, **SECOND.policy)
+    planned, notes = paper._plan(state, policy, paper.scan(store, policy, True), True, SECOND.hold_rank)
+    keys = ("side", "sleeve", "symbol", "name", "country", "shares", "rank", "score", "reason")
+    assert preview["orders"] == [{k: o[k] for k in keys} for o in planned] and preview["plan_notes"] == notes
+    assert ("sell", "CCC", "Ikke lenger kvalifisert: Aksjekurs under 5 NOK") in {
+        (o["side"], o["symbol"], o["reason"]) for o in preview["orders"]}
+    assert {h["symbol"]: h["sold"] for h in preview["holdings"]} == {"AAA": False, "CCC": True}
+    assert preview["account"] == SECOND.name and preview["coverage"]["SE"]["themes"]["low_vol"]["missing"]
+    assert preview["notes"][0].startswith("Temaene i rangeringen: I Norge (2 kvalifiserte aksjer)")  # GRW: no ASK

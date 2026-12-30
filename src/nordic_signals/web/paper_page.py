@@ -156,7 +156,8 @@ def export_json(store: Store, now: datetime | None = None, version: paper.Versio
     day; and every account's signals on paper, and the finished accounts' results."""
     now = now or utcnow()
     account = paper.account(store, now, version)
-    filled = {t["order_id"]: t["shares"] for t in account["trades"]}
+    # Shares filled against shares planned on the fill day's basis (an order filled after a split has them converted).
+    filled = {t["order_id"]: (t["shares"], t["planned"]) for t in account["trades"]}
     waiting = {o["id"] for o in account["pending"]}
     lapsed = {o["id"]: o["status"] for o in account["lapsed"]}
     orders = [{**o, "status": _status(o, filled, waiting), "note": lapsed.get(o["id"]) or _cut(o, filled)}
@@ -172,6 +173,7 @@ def export_json(store: Store, now: datetime | None = None, version: paper.Versio
     yield ',\n"trades": [' + ",\n".join(exports.to_json(t) for t in account["trades"]) + "]"
     yield ',\n"positions": [' + ",\n".join(exports.to_json(p) for p in positions) + "]"
     yield ',\n"dividends": [' + ",\n".join(exports.to_json(d) for d in account["dividends"]) + "]"
+    yield ',\n"splits": [' + ",\n".join(exports.to_json(s) for s in account["splits"]) + "]"
     beside = dict((account["yardstick"] or {}).get("history", []))
     yield ',\n"equity": [' + ",\n".join(exports.to_json({"day": day, "equity": equity, "cash": cash,
                                                           "yardstick": beside.get(day),
@@ -183,16 +185,17 @@ def export_json(store: Store, now: datetime | None = None, version: paper.Versio
     yield ',\n"finished_accounts": ' + exports.to_json(paper.finished(store, now)) + "}\n"
 
 
-def _status(o: dict[str, Any], filled: dict[int, int], waiting: set[int]) -> str:
+def _status(o: dict[str, Any], filled: dict[int, tuple[int, int]], waiting: set[int]) -> str:
     if o["id"] in filled:
-        return "delvis utført" if filled[o["id"]] < o["shares"] else "utført"
+        shares, planned = filled[o["id"]]
+        return "delvis utført" if shares < planned else "utført"
     return "venter" if o["id"] in waiting else "bortfalt"
 
 
-def _cut(o: dict[str, Any], filled: dict[int, int]) -> str | None:
-    shares = filled.get(o["id"])
-    if shares is not None and shares < o["shares"]:
-        return f"{shares} av {o['shares']} aksjer: ikke nok penger ved åpningen"
+def _cut(o: dict[str, Any], filled: dict[int, tuple[int, int]]) -> str | None:
+    shares, planned = filled.get(o["id"], (None, None))
+    if shares is not None and shares < planned:
+        return f"{shares} av {planned} aksjer: ikke nok penger ved åpningen"
     return None
 
 
@@ -253,7 +256,8 @@ def _meta(account: dict[str, Any], now: datetime, provisional: bool, sector_cap_
                       "utført (filled), delvis utført (fewer shares, see note), venter (waiting for the opening or "
                       "its prices) or bortfalt (see note).",
             "trades": "Fills at the opening price of the stock's next trading day (at_close: the opening price was "
-                      "missing, so the closing price was used); planned is the order's shares, more than shares when "
+                      "missing, so the closing price was used); planned is the order's shares (converted to the new "
+                      "share count when a split fell between the decision and the fill), more than shares when "
                       "a buy was cut to the cash at the opening. fx_rate is that day's SEK/NOK: from 29 Oct 2026 the rate "
                       "the evening's decision saw (stored with it; during the fill day itself, the latest rate); "
                       "before that, Yahoo's daily bar stamped last that day: an evening quote (about 20:30 UTC) for "
@@ -267,6 +271,10 @@ def _meta(account: dict[str, Any], now: datetime, provisional: bool, sector_cap_
                          "about 116 NOK). Yahoo "
                          "converts a dividend declared in another currency at the rate when it is fetched; the "
                          "amount stops changing two weeks after the ex-date.",
+            "splits": "Stock splits applied to a holding on the ex-date, from Yahoo's split events: ratio is new "
+                      "shares per old one, shares_before and shares the holding on either side. Nordnet holds "
+                      "whole shares, so a fraction left over is paid out in cash (nok) at the ex-date's closing "
+                      "price, without fees, and takes its part of the cost with it.",
             "equity": "The account's value at each trading day's close: cash plus holdings at their closing prices "
                       "(the last row at prices during the day while provisional). "
                       "yardstick: the same money in the indexes (meta.yardstick), at the same times.",

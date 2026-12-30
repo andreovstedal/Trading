@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from nordic_signals.advisor.features import (
     _BUYBACK_WORDS,
@@ -29,7 +29,9 @@ from nordic_signals.advisor.features import (
     buyback_start,
     insider_direction,
 )
-from nordic_signals.advisor.paper import EVENING
+# B1's evening decision, as pre-registered and run (8 Oct 2026). Pinned rather than read from ``paper.EVENING``,
+# which moved to 21:00 UTC on 29 Oct 2026, so a re-run keeps the cut-off results.md and results.json state.
+EVENING = time(20, 45)
 
 INDEX_START = date(2013, 3, 5)
 # The company's own trades, which sat in 1102 before 2017: not an insider's purchase. ``features._BUYBACK_WORDS``
@@ -217,7 +219,7 @@ def fi_purchases(rows: list[dict], share_isins: set[str], share_like: set[str],
 def fi_clusters(purchases: list[dict], evenings: list[date], kind: str = "insider_cluster") -> tuple[list[dict], dict]:
     """A cluster event on the first decision evening at which >= 2 distinct insiders (by ``pdmr``, as the code
     counts them) have purchases published within EVENT_WINDOW before the decision and still live then, after an
-    evening without. The evening decision is at ``paper.EVENING`` (20:45 UTC) on each day either market trades."""
+    evening without. The evening decision is at ``EVENING`` (20:45 UTC) on each day either market trades."""
     by_isin: dict[str, list[tuple[datetime, str, dict]]] = defaultdict(list)
     for r in purchases:
         by_isin[r["isin"]].append((utc(r["published_at"]), r["pdmr"], r))

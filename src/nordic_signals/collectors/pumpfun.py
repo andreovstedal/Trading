@@ -22,6 +22,12 @@ Each run (every 5 minutes on Railway):
    done and labelled. Every price seen for a token that passed also goes into ``pf_prices``, for the charts.
 4. **Record** the fake-money portfolio's value (``pumpfun.snapshot``).
 
+If discovery fails (an HTTP error, no answer, an answer that is not JSON, or a list without a single usable launch),
+the other steps still run, so the open positions and the accounts keep moving, and then the run raises
+``DiscoveryFailed``: it is logged as failed, with the reason, on the Data page and in ``/api/status``. pump.fun
+launches a token every few seconds, so an empty list is never a quiet moment. From 2 December 2026 the list
+answered HTTP 404 for weeks while every run was logged as a success with only a warning.
+
 Between runs, ``PumpFunCollector.quote`` (every minute on Railway) fetches the open fake-money positions'
 prices from DexScreener, so the page moves while it is open. Those quotes only feed the charts, the
 positions' current value and the exit rules; the measurement keeps to the checks above, so its numbers do
@@ -89,6 +95,10 @@ LAUNCH_FIELDS = ("market_cap", "usd_market_cap", "ath_market_cap", "complete", "
                  "twitter", "telegram", "website")
 
 
+class DiscoveryFailed(Exception):
+    """pump.fun's list of new launches could not be read. Raised at the end of the run, once the rest is done."""
+
+
 class PumpFunCollector(Collector):
     source = "pumpfun"
 
@@ -98,6 +108,7 @@ class PumpFunCollector(Collector):
         self.rpc_url = os.environ.get("SOLANA_RPC_URL") or PUBLIC_RPC
         self.private_rpc = self.rpc_url != PUBLIC_RPC
         self._warned: set[str] = set()
+        self.discovery_failed: str | None = None
         self._discover(now, sample, rng or random.Random())
         self._score(now)
         self._follow(now)
@@ -105,15 +116,29 @@ class PumpFunCollector(Collector):
         self._trail_exits(now)
         self._prune(now)
         pumpfun.snapshot(self.store, now)  # the fake-money portfolio's value, for the chart
+        if self.discovery_failed:  # last, so everything above has been done; jobs.run_source logs the run as failed
+            raise DiscoveryFailed(self.discovery_failed)
         return self.summary
 
     # 1. Discover
 
     def _discover(self, now: datetime, sample: int, rng: random.Random) -> None:
+        url = f"{API}/coins"
         params = {"offset": 0, "limit": 50, "sort": "created_timestamp", "order": "DESC", "includeNsfw": "true"}
-        coins = [c for c in self._request("GET", f"{API}/coins", params=params) or []
-                 if c.get("mint") and c.get("created_timestamp")
+        listed: Any = None
+        try:
+            listed = json.loads(self.client.request("GET", url, params=params).body)
+        except FetchError as exc:  # an HTTP error status, or no answer: the message names the status or the error
+            self.discovery_failed = f"no new launches: {exc}"
+        except ValueError:  # not JSON
+            self.discovery_failed = f"no new launches: GET {url} answered something that is not JSON"
+        finally:
+            self.summary.fetches += 1
+        coins = [c for c in (listed if isinstance(listed, list) else [])
+                 if isinstance(c, dict) and c.get("mint") and c.get("created_timestamp")
                  and str(c.get("chain_id", "solana")).startswith("solana")]
+        if not coins and not self.discovery_failed:
+            self.discovery_failed = f"no new launches: GET {url} listed none that could be used"
         t = self._table()
         known = {r["mint"] for r in self.store.query(select(t.c.mint).where(t.c.mint.in_([c["mint"] for c in coins])))}
         fresh = [c for c in coins if c["mint"] not in known]

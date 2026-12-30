@@ -3,7 +3,8 @@
 Each is bought at the opening of the stock's next trading day, as the account would, and sold at the close of its
 market's 5th trading day, the buying day being the first, with any dividend in between (Swedish ones after the
 withholding tax); after Nordnet's costs for a position of ``NOTIONAL``, against the market's index over the same days
-(``paper.INDEXES``, with dividends, from the opening to the close). Only days whose close is in count: until 18:00
+(``paper.INDEXES``, with dividends, from the opening to the close). A split in between (``advisor.splits``) counts in
+the shares bought, as it does in the account. Only days whose close is in count: until 18:00
 Norwegian time, today is not over. Whether the account ordered it is noted, but the result is the same either way,
 so the record does not depend on the account's slots or cash, and keeps growing after the account stopped buying
 them.
@@ -26,6 +27,7 @@ from sqlalchemy import select
 from ..collectors.base import NORDIC_TZ
 from ..store import Store
 from . import paper
+from .splits import Split, split_factor
 
 LOGGED_FROM = date(2026, 10, 9)  # the first evening logged; lekepenger-1's trades from 5 to 8 Oct are only in its log
 SAME_EVENT = timedelta(days=7)
@@ -52,18 +54,19 @@ def record(store: Store, now: datetime | None = None) -> dict[str, Any]:
         return {"events": [], "types": [], "total": _stats([])}
     prices = _prices(store, events)
     stocks = {e["instrument_id"]: e for e in events}
+    since = min(e["decided_on"] for e in events)
+    splits = paper._splits(store, stocks, since)
     dividends: dict[int, list[tuple[date, float, str]]] = defaultdict(list)
-    for ex_date, instrument_id, amount, currency in paper._dividends(store, stocks,
-                                                                   min(e["decided_on"] for e in events)):
+    for ex_date, instrument_id, amount, currency in paper._dividends(store, stocks, since, splits=splits):
         dividends[instrument_id].append((ex_date, amount, currency))
     indexes, fx = paper._indexes(store), paper._fx(store)
-    close = paper._closes(prices)
+    close = paper._closes(prices, splits)
     local = now.astimezone(NORDIC_TZ)
     closed = local.date() if local.time() >= paper.AFTER_CLOSE else local.date() - timedelta(days=1)
     latest = min(closed, max((d for series in prices.values() for d in series), default=closed))
     for e in events:
         e.update(_follow(e, prices.get(e["instrument_id"], {}), close, indexes.get(e["country"], {}), latest,
-                         dividends.get(e["instrument_id"], []), fx))
+                         dividends.get(e["instrument_id"], []), fx, splits.get(e["instrument_id"], [])))
     done = [e for e in events if e["excess"] is not None]
     types = [{"signal_type": kind, "label": SIGNALS.get(kind, kind),
               **_stats([e for e in done if e["signal_type"] == kind])}
@@ -86,7 +89,8 @@ def _prices(store: Store, events: list[dict[str, Any]]) -> dict[int, dict[date, 
 
 
 def _follow(e: dict[str, Any], series: dict[date, tuple], close: Any, index: dict[date, tuple], latest: date,
-            dividends: list[tuple[date, float, str]], fx: dict[str, list[tuple[date, float]]]) -> dict[str, Any]:
+            dividends: list[tuple[date, float, str]], fx: dict[str, list[tuple[date, float]]],
+            splits: list[Split] | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {"status": "venter", "entry_day": None, "exit_day": None, "ret": None, "dividend": None,
                            "costs": None, "index_ret": None, "net": None, "excess": None}
     traded = sorted(d for d in series if e["decided_on"] < d <= latest)
@@ -101,9 +105,11 @@ def _follow(e: dict[str, Any], series: dict[date, tuple], close: Any, index: dic
     if len(held) < paper.SHORT_HOLD:
         return out
     exit_day = held[-1]
-    bought, sold = series[entry][0] or series[entry][1], close(e["instrument_id"], exit_day)
+    # The exit day's close and each dividend per share bought at the entry: a split in between multiplied them.
+    bought, sold = series[entry][0] or series[entry][1], close(e["instrument_id"], exit_day, entry)
     moved = sold / bought - 1
     paid = sum(_in_stock_currency(amount, currency, e["currency"], ex_date, fx)
+               * split_factor(splits or [], entry, ex_date)
                for ex_date, amount, currency in dividends if entry < ex_date <= exit_day)
     if e["country"] == "SE":
         paid *= 1 - paper.SE_DIVIDEND_TAX

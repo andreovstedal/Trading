@@ -122,7 +122,9 @@ def test_eligibility_rules(store):
 
 def test_ask_accounts_only_get_regulated_markets(store):
     scored = scored_universe(store, ask_only=True)
-    assert scored["GRW"].exclusion == "Ikke notert på regulert marked (ikke tillatt på ASK)"
+    assert scored["GRW"].exclusion == ("Ikke notert på regulert marked (ASK-filteret tar bare med regulerte markeder, "
+                                       "selv om en ASK fra 2027 også kan eie aksjer på Euronext Growth, First North "
+                                       "o.l.)")
 
 
 def test_a_notice_starting_a_programme_announced_before_is_not_a_new_start():
@@ -368,6 +370,31 @@ def test_outcomes_use_closing_prices_only(store):
     assert [round(o["ret"], 6) for o in outcomes] == [0.1] * 6
 
 
+def test_an_outcome_across_a_split_counts_the_new_shares(store):
+    """Nordnet's prices are as traded: from a 2:1 split's ex-date AAA trades at half, and a share held at the start
+    is two."""
+    now = seed_universe(store)
+    rec_id = recommend.create(store, Policy(account_value=200_000, max_positions=4))
+    recommend.run(store, rec_id)
+    eligible = {line["symbol"]: (line["instrument_id"], line["ref_price"])
+                for line in _lines(store, rec_id) if line["eligible"]}
+    aaa = eligible["AAA"][0]
+    for day in (1, 2):
+        store.upsert("nordnet_observations", [
+            {"instrument_id": i, "observed_at": _local_time(now, day, 22, 30), "tick_at": _local_time(now, day, 16, 25),
+             "last": ref * 1.1 / (2 if i == aaa and day == 2 else 1)} for i, ref in eligible.values()],
+            fetch_id=_fetch(store, now))
+    ex_date = _local_time(now, 2, 9, 0)
+    store.upsert("splits", [{"symbol": "AAA.OL", "ts": int(ex_date.timestamp()), "ex_date": ex_date.date(),
+                             "numerator": 2, "denominator": 1}], fetch_id=_fetch(store, ex_date))
+
+    assert evaluate(store) == 6 * 2  # horizons 1 and 2
+    o = store.table("outcomes")
+    outcomes = {r["horizon_days"]: r for r in store.query(select(o).where(o.c.instrument_id == aaa))}
+    assert outcomes[1]["ret"] == pytest.approx(0.1) and outcomes[2]["ret"] == pytest.approx(0.1)
+    assert outcomes[2]["end_price"] == pytest.approx(eligible["AAA"][1] * 1.1)  # per share held at the start
+
+
 def test_prices_before_the_open_use_the_previous_close(store):
     now = seed_universe(store)
     # Just after Nordnet's morning reset AAA shows last = 0 and turnover = 0, with yesterday's price in "close".
@@ -403,3 +430,85 @@ def _local_time(now, days_later, hour, minute):
 
 def _fetch(store, now):
     return store.record_fetch("test", FetchedResponse("GET", "https://example.test/", 200, "", b"x", now))
+
+
+# Theme coverage (advisor.coverage)
+
+def _daily_closes(store, symbol, now, days_ago, fetched=None):
+    """Yahoo daily bars for ``symbol``, one per entry of ``days_ago``, with closes that move a little."""
+    fetch_id = store.record_fetch("test", FetchedResponse("GET", f"https://example.test/{symbol}", 200, "", b"x",
+                                                          fetched or now - timedelta(hours=3)))
+    rows = []
+    for k, ago in enumerate(days_ago):
+        at = now - timedelta(days=ago)
+        rows.append({"symbol": symbol, "interval": "1d", "ts": int(at.timestamp()), "ts_utc": at,
+                     "close": 100.0 + (k % 5)})
+    store.upsert("price_bars", rows, fetch_id=fetch_id)
+
+
+def test_coverage_counts_the_price_history_as_the_volatility_needs_it(store):
+    """coverage mirrors features' window and minimum (features.py has them as literals): 41 closes in the last 100
+    days give a volatility, 40 do not, and a close from before the window does not count."""
+    from nordic_signals.advisor import coverage
+    from nordic_signals.advisor.features import Stock, _add_yahoo_history
+    now = datetime(2027, 1, 4, 21, tzinfo=NORDIC_TZ)
+    inside = coverage.VOLATILITY_WINDOW.days - 1
+    _daily_closes(store, "ENOUGH.OL", now, range(1, 1 + coverage.VOLATILITY_MIN_BARS))  # 41
+    _daily_closes(store, "SHORT.OL", now, range(1, coverage.VOLATILITY_MIN_BARS))  # 40
+    _daily_closes(store, "GAPS.OL", now, [*range(1, coverage.VOLATILITY_MIN_BARS), inside + 2])  # 40, and one older
+    stocks = [Stock(i, None, None, name, name, "NO", [], "ESH", "NOK", now, 100.0)
+              for i, name in enumerate(("ENOUGH", "SHORT", "GAPS", "NONE"))]
+
+    _add_yahoo_history(store, stocks, now)
+
+    assert [s.features["volatility"] is not None for s in stocks] == [True, False, False, False]
+    assert coverage.daily_bars(store, ["ENOUGH.OL", "SHORT.OL", "GAPS.OL", "NONE.OL"], now) == {
+        "ENOUGH.OL": 41, "SHORT.OL": 40, "GAPS.OL": 40, "NONE.OL": 0}
+    # A year is fetched again only where none was loaded: GAPS has older bars, so its gaps are its own.
+    assert coverage.too_short(store, ["ENOUGH.OL", "SHORT.OL", "GAPS.OL", "NONE.OL"], now) == ["SHORT.OL", "NONE.OL"]
+
+
+def test_a_recommendation_stores_its_theme_coverage(store):
+    """Per country: the eligible stocks, the share with each theme, whether it counted (scoring's own 50 % rule),
+    and the price history of those without a volatility. Norway: 2 of 3 have one, so it counts; Sweden: 1 of 3."""
+    from nordic_signals.advisor import coverage
+    now = seed_universe(store)
+    _daily_closes(store, "AAA.OL", now, range(1, 61))
+    _daily_closes(store, "BBB.OL", now, range(1, 46))
+    _daily_closes(store, "SEA-B.ST", now, range(1, 51))
+    _daily_closes(store, "SEB.ST", now, range(1, 31))  # too few
+    rec_id = recommend.create(store, Policy(account_value=200_000, max_positions=4))
+    recommend.run(store, rec_id)
+
+    rec = store.get("recommendations", id=rec_id)
+    summary = rec["summary"]["coverage"]
+    assert {c: v["eligible"] for c, v in summary.items()} == {"NO": 3, "SE": 3}  # AAA, BBB, GRW; SEA B, SEB, SEC
+    no, se = summary["NO"]["themes"]["low_vol"], summary["SE"]["themes"]["low_vol"]
+    assert (no["have"], no["counted"], se["have"], se["counted"]) == (2, True, 1, False)
+    assert no["missing"] == [{"symbol": "GRW", "name": "GRW Corp", "bars": 0}]
+    assert [(m["symbol"], m["bars"]) for m in se["missing"]] == [("SEC", 0), ("SEB", 30)]
+    assert summary["NO"]["themes"]["momentum"] == {"have": 3, "share": 1.0, "counted": True}
+    for country in summary.values():  # the switch as scoring.py has it
+        vol = country["themes"]["low_vol"]
+        assert vol["counted"] == (vol["have"] >= vol["needed"] * country["eligible"])
+    lines = _lines(store, rec_id)
+    themes = {line["symbol"]: line["themes"]["low_vol"] for line in lines if line["eligible"]}
+    assert themes["AAA"] is not None and themes["SEA B"] is None  # Sweden scored without the theme
+    # The same coverage, read back from the stored lines (as for a recommendation made before it was stored).
+    without_lists = {c: {**v, "themes": {t: {k: x for k, x in tv.items() if k != "missing"}
+                                         for t, tv in v["themes"].items()}} for c, v in summary.items()}
+    assert coverage.from_lines(lines) == coverage.stored(store, rec_id) == without_lists
+
+
+def test_a_failing_coverage_never_stops_a_recommendation(store, monkeypatch):
+    """The coverage is a record, not part of the advice: the play-money account's evening must not fail on it."""
+    def broken(*_args, **_kwargs):
+        raise ValueError("no price history")
+    seed_universe(store)
+    monkeypatch.setattr(recommend.coverage, "history", broken)
+    rec_id = recommend.create(store, Policy(account_value=200_000, max_positions=4))
+
+    recommend.run(store, rec_id)
+
+    rec = store.get("recommendations", id=rec_id)
+    assert rec["status"] == "done" and rec["summary"]["coverage"] is None and rec["summary"]["positions"] == 4

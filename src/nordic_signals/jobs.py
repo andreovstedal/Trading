@@ -8,16 +8,18 @@ from typing import Any
 
 from sqlalchemy import func, select
 
+from .advisor import coverage
 from .collectors import COLLECTORS, RunSummary
 from .collectors.base import days_back, local_today
-from .collectors.yahoo import universe_symbols
+from .collectors.yahoo import EXCHANGE_SUFFIX, universe_symbols, yahoo_symbol
 from .http import PoliteClient
-from .store import Store
+from .store import Store, utcnow
 
 log = logging.getLogger("nordic_signals")
 
 FX_SYMBOLS = ["SEKNOK=X"]  # NOK per SEK, to size Swedish positions in a NOK account
 INDEX_SYMBOLS = ["OSEBX.OL", "^OMXSBGI"]  # the play-money stock account's yardstick (advisor.paper.INDEXES)
+HISTORY_RANGE = "1y"  # what the one-off history load fetches; the nightly prices fill a short history with it
 
 # Named sets of collector runs, in order.
 # - intraday: light enough to run every 15 minutes in market hours.
@@ -85,7 +87,10 @@ def options_for(store: Store, source: str, raw: dict[str, Any]) -> dict[str, Any
         symbols = list(raw.get("symbols", []))
         if raw.get("universe"):
             symbols += universe_symbols(store, raw["universe"], raw.get("limit"))
-        return {"symbols": symbols, "range_": raw.get("range_", "5d"), "interval": raw.get("interval", "1d")}
+        opts = {"symbols": symbols, "range_": raw.get("range_", "5d"), "interval": raw.get("interval", "1d")}
+        if raw.get("fill_history"):
+            opts["ranges"] = dict.fromkeys(history_to_fill(store, symbols), HISTORY_RANGE)
+        return opts
     if source == "yahoo-sektor":
         symbols = list(raw.get("symbols", []))
         if raw.get("universe"):
@@ -96,6 +101,31 @@ def options_for(store: Store, source: str, raw: dict[str, Any]) -> dict[str, Any
     if source == "krypto":
         return {}
     raise ValueError(f"unknown source {source}")
+
+
+def history_to_fill(store: Store, symbols: list[str], now: datetime | None = None) -> list[str]:
+    """The symbols the nightly prices fetch a year for instead of 5 days: those whose stored daily history is too
+    short for the model's volatility (``advisor.coverage.too_short``). A gap left by an interrupted history load, or
+    a share new to the universe, then closes in one night instead of the eight weeks of 5-day fetches it takes, with
+    the same one request per share. Shares a play-money account has ordered or logged a signal for keep the 5 days:
+    its replay and its record of the signals read their bars and dividends, and a year fetched again would rewrite
+    past days with Yahoo's figures of today."""
+    followed = _paper_symbols(store)
+    short = coverage.too_short(store, [s for s in symbols if s not in followed], now or utcnow())
+    if short:
+        log.info("yahoo: a year of prices for %d of %d symbols, their history is too short", len(short), len(symbols))
+    return short
+
+
+def _paper_symbols(store: Store) -> set[str]:
+    """The Yahoo symbols of every share a play-money account has ordered or logged a signal for."""
+    out = set()
+    for name in ("paper_orders", "paper_signals"):
+        t = store.table(name)
+        for r in store.query(select(t.c.symbol, t.c.country).distinct()):
+            if r["symbol"] and r["country"] in EXCHANGE_SUFFIX:
+                out.add(yahoo_symbol(r["symbol"], r["country"]))
+    return out
 
 
 def universe_names(store: Store, countries: list[str], limit: int | None) -> list[str]:

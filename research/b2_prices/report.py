@@ -25,6 +25,12 @@ def num(x: float | None, d: int = 2) -> str:
     return "–" if x is None else f"{x:.{d}f}".replace("-", "−")
 
 
+def _month(day: str) -> str:
+    months = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+              "November", "December")
+    return f"{months[int(day[5:7]) - 1]} {day[:4]}"
+
+
 def verdict(t: float) -> str:
     if abs(t) < 2:
         return "not distinguishable from zero"
@@ -59,8 +65,14 @@ def write_report(r: dict[str, Any], path: Path) -> None:  # noqa: PLR0915
         f"{p['min_adv_nok'] / 1e6:.3f} mill. NOK, one share class per issuer; no market-cap or P/E filter.")
     add("- **Score** (`scoring.py`): mom = (1 + r₁₂ₘ)/(1 + r₁ₘ) − 1; vol = sd(log total returns, last 61 closes) × √252; "
         "ranks within country; score = mean(rank_mom, 1 − rank_vol).")
+    eligible = {d: c["NO"] + c["SE"] for d, c in u["eligible_by_month_end"].items()}
+    first, last = min(eligible), max(eligible)
     add(f"- **Book:** signal at the month-end close, trade at the next opening (the paper account: a trading day "
-        f"later); top {p['n_positions']} bought, kept while ≤ {p['hold_rank']}.")
+        f"later); top {p['n_positions']} bought, kept while ≤ {p['hold_rank']}. Eligible stocks at the year ends: "
+        f"{eligible[first]} ({_month(first)}) to {eligible[last]} ({_month(last)}), mean "
+        f"{sum(eligible.values()) / len(eligible):.0f}, so {p['hold_rank']} was about "
+        f"{pct(sum(p['hold_rank'] / n for n in eligible.values()) / len(eligible), 0)} of them on average "
+        "(lekepenger-2's 24 of 264 on 2 November 2026: 9.1 %).")
     add(f"- **Costs:** `paper.costs` plus an EDGE half-spread (`bidask.edge(sign=True)`, {p['edge_window_days']} "
         "days, negatives as 0, cap 5 %).")
     add("- **Statistics:** a year = 12 × mean monthly excess; SE = 12 × sd/√n; t = mean/(sd/√n).")
@@ -128,6 +140,15 @@ def write_report(r: dict[str, Any], path: Path) -> None:  # noqa: PLR0915
     add(f"- *Exploratory:* net vs index {h0[:4]}–{h0[-7:-3]} {pct(h[h0]['excess_a_year'], signed=True)} (t "
         f"{num(h[h0]['t'])}), {h1[:4]}–{h1[-7:-3]} {pct(h[h1]['excess_a_year'], signed=True)} (t {num(h[h1]['t'])}). "
         f"Score quintiles (EW gross, best first): {', '.join(pct(x, 1) for x in q)}.")
+    cap = b["net, sector cap 3 (exploratory)"]
+    add("- *Exploratory, in results.json since 8 October 2026 but first reported here on 30 December:* the same book "
+        f"with at most 3 stocks from one Yahoo sector (`net, sector cap 3`) made {pct(cap['book']['cagr'])} a year "
+        f"against {pct(net['book']['cagr'])}, {pct(cap['vs_index']['excess_a_year'], signed=True)} over its index "
+        f"blend against {pct(net['vs_index']['excess_a_year'], signed=True)} (its country mix had a weaker index), "
+        f"with costs of {pct(cap['cost_a_year'])} against {pct(net['cost_a_year'])} and a worst fall of "
+        f"{pct(cap['book']['max_drawdown'])} against {pct(net['book']['max_drawdown'])}; its tracking error was "
+        f"lower, {pct(cap['vs_index']['tracking_error'])} against {pct(net['vs_index']['tracking_error'])}. Model v4 "
+        "adopted the cap the next day as a risk preference, not on this result.")
     add("")
     add("## Repairs and gaps")
     add("")

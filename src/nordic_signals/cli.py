@@ -154,7 +154,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--short", type=float, default=10.0, help="percent in the short-term sleeve (default 10)")
     p.add_argument("--max-positions", type=int, default=12)
     p.add_argument("--min-position", type=float, default=20_000.0, help="smallest position in NOK")
-    p.add_argument("--ask", action="store_true", help="Norwegian ASK: regulated markets only")
+    p.add_argument("--ask", action="store_true",
+                   help="Norwegian ASK, narrowly: EEA companies on regulated markets only (from 2027 an ASK may "
+                        "also hold shares on MTFs such as Euronext Growth; this filter leaves them out)")
     p.add_argument("--trade-short", action="store_true", help="give the short-term sleeve real money")
     p.add_argument("--refresh", action="store_true", help="run the refresh collectors first")
 

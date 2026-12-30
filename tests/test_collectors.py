@@ -1,14 +1,15 @@
 """Collectors end to end against a fake server serving recorded responses."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 import pytest
 from conftest import FI_AGGREGATE_ROWS, FI_POSITION_ROWS, fixture_bytes, fixture_json, make_ods
+from sqlalchemy import select
 
 from nordic_signals import cli
 from nordic_signals.collectors import COLLECTORS, fi_insider, yahoo
-from nordic_signals.http import FetchError
+from nordic_signals.http import FetchError, FetchedResponse
 from nordic_signals.store import Store
 
 NEWSWEB = "https://api3.oslo.oslobors.no/v1/newsreader"
@@ -219,6 +220,33 @@ def test_sectors_from_yahoos_search_once_a_month(server, store):
     assert rows == {"FRO.OL": "Energy", "OET.OL": "Industrials", "GONE.OL": None}  # looked up once: not listed
 
 
+def test_a_search_miss_keeps_a_known_sector_and_waits_a_month(server, store):
+    """A lookup that finds no sector (HTTP 404, or an answer that lists the share without one) must not blank the
+    sector the share had: a blank lifts the advisor's cap on one sector for it."""
+    answers = {"EQNR.OL": {"quotes": [{"symbol": "EQNR.OL", "sector": "Energy", "industry": "Oil & Gas Integrated"}]},
+               "OET.OL": {"quotes": [{"symbol": "OET.OL", "sector": "Industrials", "industry": "Marine Shipping"}]},
+               "NEW.OL": {"quotes": []}}
+    server.add("GET", SEARCH, lambda request: httpx.Response(200, json=answers[request.url.params["q"]])
+               if request.url.params["q"] in answers else httpx.Response(404))
+    symbols = ["EQNR.OL", "OET.OL", "NEW.OL"]
+    run("yahoo-sektor", server, store, symbols=symbols[:2])
+    sectors = store.table("sectors")
+    with store.engine.begin() as conn:  # a month and a day later: due again
+        conn.execute(sectors.update().values(last_seen_at=datetime.now(timezone.utc) - timedelta(days=31)))
+    del answers["EQNR.OL"]  # Yahoo's search answers 404
+    answers["OET.OL"] = {"quotes": [{"symbol": "OET.OL"}]}  # listed, without a sector
+
+    summary = run("yahoo-sektor", server, store, symbols=symbols)
+
+    rows = {r["symbol"]: (r["sector"], r["industry"]) for r in store.query(sectors.select())}
+    assert rows == {"EQNR.OL": ("Energy", "Oil & Gas Integrated"), "OET.OL": ("Industrials", "Marine Shipping"),
+                    "NEW.OL": (None, None)}
+    assert summary.warnings == ["EQNR.OL: ikke i Yahoos søk, beholder sektoren Energy",
+                                "OET.OL: uten sektor i Yahoos søk, beholder sektoren Industrials",
+                                "NEW.OL: ikke i Yahoos søk"]
+    assert run("yahoo-sektor", server, store, symbols=symbols).fetches == 0  # looked up: tried again in 30 days
+
+
 def test_yahoo_warns_on_bad_symbol_and_continues(server, store):
     server.add("GET", f"{CHART}/MOWI.OL", httpx.Response(200, json=fixture_json("yahoo_chart.json")))
     server.add("GET", f"{CHART}/NOPE.OL",
@@ -230,6 +258,116 @@ def test_yahoo_warns_on_bad_symbol_and_continues(server, store):
 
     assert summary.tables["price_bars"].inserted == 2
     assert [w.split(":")[0] for w in summary.warnings] == ["NOPE.OL", "GONE.OL"]  # a 404 does not stop the run
+
+
+
+def test_yahoo_fetches_a_longer_range_for_the_symbols_given_one(server, store):
+    """The nightly prices fill a short history: a year for some symbols, still one request each."""
+    for symbol in ("MOWI.OL", "EQNR.OL"):
+        server.add("GET", f"{CHART}/{symbol}", httpx.Response(200, json=fixture_json("yahoo_chart.json")))
+
+    summary = run("yahoo", server, store, symbols=["MOWI.OL", "EQNR.OL"], range_="5d", ranges={"EQNR.OL": "1y"})
+
+    assert [(r.url.path.rsplit("/", 1)[-1], r.url.params["range"]) for r in server.requests] == [
+        ("MOWI.OL", "5d"), ("EQNR.OL", "1y")]
+    assert summary.fetches == 2
+
+def chart(symbol, closes, splits=()):
+    """A daily chart answer: ``closes`` per timestamp, and split events as (timestamp, numerator, denominator)."""
+    stamps = sorted(closes)
+    return {"chart": {"error": None, "result": [{
+        "meta": {"symbol": symbol, "currency": "NOK", "dataGranularity": "1d"},
+        "timestamp": stamps,
+        "events": {"splits": {str(ts): {"date": ts, "numerator": num, "denominator": den,
+                                        "splitRatio": f"{num}:{den}"} for ts, num, den in splits}},
+        "indicators": {"quote": [{"open": [closes[t] for t in stamps], "close": [closes[t] for t in stamps],
+                                  "high": [None] * len(stamps), "low": [None] * len(stamps),
+                                  "volume": [1000] * len(stamps)}],
+                       "adjclose": [{"adjclose": [closes[t] for t in stamps]}]}}]}}
+
+
+def test_a_new_split_fetches_the_shares_history_again_on_its_new_basis(server, store):
+    """Yahoo halves every price before a 2:1 split once it knows of it, but the nightly fetch rewrites only its
+    5 days: a year is fetched again, so the bars the volatility reads have no jump on the ex-date."""
+    day = 86_400
+    ex = 1_790_924_400  # a Tuesday, 07:00 UTC
+    older = {ex - k * day: 100.0 for k in range(7, 30)}  # stored before, as traded then
+    store.upsert("price_bars", [{"symbol": "MOWI.OL", "interval": "1d", "ts": ts, "close": close, "adjclose": close}
+                                for ts, close in older.items()],
+                 fetch_id=store.record_fetch("yahoo", FetchedResponse("GET", CHART, 200, "", b"x",
+                                                                      datetime(2026, 9, 20, tzinfo=timezone.utc))))
+    recent = {ex - k * day: 50.0 for k in range(1, 5)} | {ex: 51.0}
+    history = {ts: 50.0 for ts in older} | recent
+
+    def answer(request):
+        closes = history if request.url.params["range"] == "1y" else recent
+        return httpx.Response(200, json=chart("MOWI.OL", closes, [(ex, 2, 1)]))
+    server.add("GET", f"{CHART}/MOWI.OL", answer)
+    server.add("GET", f"{CHART}/EQNR.OL", httpx.Response(200, json=chart("EQNR.OL", {ex: 10.0}, [(ex, 1, 10)])))
+
+    summary = run("yahoo", server, store, symbols=["MOWI.OL", "EQNR.OL"], ranges={"EQNR.OL": "1y"})
+
+    # EQNR's year already has the split in it: no second request.
+    assert [(r.url.path.rsplit("/", 1)[-1], r.url.params["range"]) for r in server.requests] == [
+        ("MOWI.OL", "5d"), ("MOWI.OL", "1y"), ("EQNR.OL", "1y")]
+    assert summary.tables["splits"].inserted == 2
+    bars = store.table("price_bars")
+    closes = [r["close"] for r in store.query(select(bars.c.close).where(bars.c.symbol == "MOWI.OL")
+                                              .order_by(bars.c.ts))]
+    assert closes == [50.0] * (len(closes) - 1) + [51.0]
+
+    server.requests.clear()
+    run("yahoo", server, store, symbols=["MOWI.OL"])  # the next night: the split is stored, one request
+    assert [r.url.params["range"] for r in server.requests] == ["5d"]
+
+
+def test_a_splits_year_that_failed_is_fetched_on_the_next_run(server, store):
+    """The year after a new split can fail (four 503s in a row): the run warns and goes on with the other shares,
+    and the next run fetches the year, because bars before the split were not seen after it was stored. A split
+    stored before splits were followed by a year's fetch is put right the same way."""
+    day = 86_400
+    now = datetime.now(timezone.utc)
+    ex = int(datetime(now.year, now.month, now.day, 7, tzinfo=timezone.utc).timestamp()) - 20 * day  # 10 for 1
+    older = {ex - k * day: 1_000.0 for k in range(5, 40)}  # stored before, as traded then
+    store.upsert("price_bars", [{"symbol": "ATORX.ST", "interval": "1d", "ts": ts, "close": close, "adjclose": close}
+                                for ts, close in older.items()],
+                 fetch_id=store.record_fetch("yahoo", FetchedResponse("GET", CHART, 200, "", b"x",
+                                                                      now - timedelta(days=30))))
+    recent = {ex - k * day: 100.0 for k in range(5)}
+    year = {"fails": True}
+
+    def answer(request):
+        if request.url.params["range"] != "1y":
+            return httpx.Response(200, json=chart("ATORX.ST", recent, [(ex, 10, 1)]))
+        if year["fails"]:
+            return httpx.Response(503)
+        return httpx.Response(200, json=chart("ATORX.ST", dict.fromkeys(older, 100.0) | recent, [(ex, 10, 1)]))
+    server.add("GET", f"{CHART}/ATORX.ST", answer)
+    server.add("GET", f"{CHART}/EQNR.OL", httpx.Response(200, json=chart("EQNR.OL", {ex: 10.0})))
+    bars = store.table("price_bars")
+
+    def requests():
+        sent = [(r.url.path.rsplit("/", 1)[-1], r.url.params["range"]) for r in server.requests]
+        server.requests.clear()
+        return sent
+
+    def closes():
+        return {r["close"] for r in store.query(select(bars.c.close).where(bars.c.symbol == "ATORX.ST"))}
+
+    summary = run("yahoo", server, store, symbols=["ATORX.ST", "EQNR.OL"])
+
+    assert requests() == [("ATORX.ST", "5d"), *[("ATORX.ST", "1y")] * 4, ("EQNR.OL", "5d")]
+    (warning,) = summary.warnings
+    assert warning.startswith("ATORX.ST: fikk ikke hentet et år med kurser etter splitten, prøver igjen neste gang (")
+    assert closes() == {1_000.0, 100.0}  # the bars before the split on the old basis: a 10x jump
+
+    year["fails"] = False
+    run("yahoo", server, store, symbols=["ATORX.ST", "EQNR.OL"])  # the next night: the split is not new
+    assert requests() == [("ATORX.ST", "5d"), ("ATORX.ST", "1y"), ("EQNR.OL", "5d")]
+    assert closes() == {100.0}
+
+    run("yahoo", server, store, symbols=["ATORX.ST", "EQNR.OL"])
+    assert requests() == [("ATORX.ST", "5d"), ("EQNR.OL", "5d")]
 
 
 def test_yahoo_keeps_a_settled_dividend_but_a_new_one_moves(server, store, monkeypatch):

@@ -136,13 +136,18 @@ def test_on_by_default_on_railway(env, expected):
 
 def test_the_pumpfun_job_runs_the_collector(server, store, monkeypatch):
     monkeypatch.delenv("SOLANA_RPC_URL", raising=False)
-    server.add("GET", "https://frontend-api-v3.pump.fun/coins", httpx.Response(200, json=[]))
+    # One usable launch: an empty list is a failed discovery (tests/test_pumpfun.py). Found just now, it is not due
+    # for scoring yet, so the run asks nothing else.
+    launched = int(datetime.now(timezone.utc).timestamp() * 1000)
+    server.add("GET", "https://frontend-api-v3.pump.fun/coins", httpx.Response(200, json=[
+        {"mint": "m1", "name": "m1 coin", "symbol": "M1", "creator": "c1", "created_timestamp": launched}]))
     monkeypatch.setattr(scheduler, "JOBS", [job for job in scheduler.JOBS if job.name == "pumpfun"])
 
     assert Scheduler(store, client_factory=server.client).run_due("pumpfun") == ["pumpfun"]
 
     (run,) = store.last_runs()
     assert run["source"] == "pumpfun" and run["ok"] is True
+    assert [r.url.path for r in server.requests] == ["/coins"]
 
 
 def test_the_play_money_stocks_are_fetched_while_a_market_is_open(store, monkeypatch):
@@ -171,3 +176,45 @@ def test_quotes_run_every_minute_without_logging_runs(store, monkeypatch):
     clock.now += timedelta(seconds=scheduler.TICK)
     assert schedule.run_due("pumpfun") == ["pumpfun-quotes"]
     assert len(quoted) == 2 and store.last_runs() == []
+
+
+def test_the_nightly_prices_fetch_a_year_for_shares_whose_history_is_too_short(store, monkeypatch):
+    """A gap left by an interrupted history load closes in one night, with the same one request per share. Shares
+    that rarely trade (older bars, gaps in the window) and those the play-money accounts ordered or followed keep
+    the 5 days: a year fetched again would rewrite the bars and dividends their replay reads."""
+    from nordic_signals.http import FetchedResponse
+    now = scheduler.utcnow()
+    fetch_id = store.record_fetch("test", FetchedResponse("GET", "https://example.test/", 200, "", b"z",
+                                                          now - timedelta(hours=1)))
+    names = ["ENOUGH", "SHORT", "NONE", "GAPS", "HELD", "SIGNAL", "SWEDE"]
+    store.upsert("instruments", [{"instrument_id": i, "symbol": name, "exchange_country": "SE" if name == "SWEDE" else "NO",
+                                  "is_tradable": True} for i, name in enumerate(names, 1)], fetch_id=fetch_id)
+
+    def bars(symbol, days_ago):
+        store.upsert("price_bars", [{"symbol": symbol, "interval": "1d", "ts": int((now - timedelta(days=d)).timestamp()),
+                                     "ts_utc": now - timedelta(days=d), "close": 10.0} for d in days_ago],
+                     fetch_id=fetch_id)
+    bars("ENOUGH.OL", range(1, 42))
+    bars("SHORT.OL", range(1, 41))
+    bars("GAPS.OL", [*range(1, 21), 150, 200])  # a year was loaded; it rarely trades
+    with store.engine.begin() as conn:
+        conn.execute(insert(store.table("paper_orders")).values(
+            account="lekepenger-2", decided_on=now.date(), decided_at=now, instrument_id=5, symbol="HELD",
+            country="NO", side="buy", shares=1, sleeve="long"))
+        conn.execute(insert(store.table("paper_signals")).values(
+            account="lekepenger-2", decided_on=now.date(), decided_at=now, instrument_id=6, symbol="SIGNAL",
+            country="NO", signal_type="buyback_start"))
+    calls = []
+    monkeypatch.setattr(scheduler.jobs, "run_source",
+                        lambda _store, _client, source, **options: calls.append((source, options)) or object())
+
+    (prices,) = [job for job in scheduler.JOBS if job.name == "prices"]
+    assert prices.run(store, NoNetwork()) is True
+
+    ((source, options),) = calls
+    assert source == "yahoo" and options["range_"] == "5d"
+    assert options["symbols"] == ["ENOUGH.OL", "SHORT.OL", "NONE.OL", "GAPS.OL", "HELD.OL", "SIGNAL.OL", "SWEDE.ST"]
+    assert options["ranges"] == {"SHORT.OL": "1y", "NONE.OL": "1y", "SWEDE.ST": "1y"}
+    # The quick runs for SEK/NOK and the indexes are as before.
+    daily = dict(scheduler.jobs.SETS["daily"])["yahoo"]
+    assert "ranges" not in scheduler.jobs.options_for(store, "yahoo", daily)

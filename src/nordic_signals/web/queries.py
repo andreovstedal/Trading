@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 
+from .. import pumpfun
 from ..advisor.features import NEWSWEB_INSIDER, build_features, insider_direction
 from ..collectors.base import NORDIC_TZ
 from ..jobs import SETS
@@ -28,6 +29,8 @@ SOURCES = {
     "lekepenger-kurser": "Lekepengekontoens aksjer hver halvtime mens børsene er åpne, og en time etter (Yahoo)",
     "yahoo-sektor": "Hver aksjes sektor og bransje, slått opp på nytt etter 30 dager (Yahoo)",
 }
+CORE = ("nordnet", "newsweb", "fi-insider", "fi-short", "no-short")  # what the recommendations are made from
+MAX_AGE = timedelta(days=4)  # a core source without a successful run for this long is stale
 
 
 def recent_recommendations(store: Store, limit: int = 15) -> list[dict[str, Any]]:
@@ -65,7 +68,8 @@ def exclusion_counts(lines: list[dict[str, Any]]) -> list[tuple[str, int]]:
 
 
 def source_status(store: Store) -> list[dict[str, Any]]:
-    """Latest run and latest successful run for each source."""
+    """Latest run and latest successful run for each source, and why its data is stale (``stale_sources``; None
+    when it is not); for pump.fun also when the newest launch it found was created."""
     runs = store.table("runs")
     latest = {r["source"]: r for r in store.last_runs()}
     ok_rows = store.query(
@@ -73,10 +77,11 @@ def source_status(store: Store) -> list[dict[str, Any]]:
         .group_by(runs.c.source)
     )
     last_ok = {r["source"]: r["at"] for r in ok_rows}
+    now = utcnow()
     out = []
     for source, purpose in SOURCES.items():
         run = latest.get(source)
-        out.append({
+        status = {
             "source": source,
             "purpose": purpose,
             "last_ok": _aware(last_ok.get(source)),
@@ -84,14 +89,32 @@ def source_status(store: Store) -> list[dict[str, Any]]:
             "state": None if run is None else ("running" if run["ok"] is None else ("ok" if run["ok"] else "failed")),
             "error": run["error"] if run else None,
             "summary": run["summary"] if run else None,
-        })
+        }
+        if source == "pumpfun":
+            status["newest_launch"] = pumpfun.newest_launch(store)
+        status["stale"] = _stale(status, now, MAX_AGE)
+        out.append(status)
     return out
 
 
-def stale_sources(statuses: list[dict[str, Any]], *, max_age: timedelta = timedelta(days=4)) -> list[str]:
+def stale_sources(statuses: list[dict[str, Any]], *, max_age: timedelta = MAX_AGE) -> list[str]:
+    """The sources whose data is too old: a core source without a successful run for ``max_age``, and pump.fun
+    once it has run but found no launch newer than ``pumpfun.STALE_AFTER``. pump.fun's runs can succeed with
+    nothing new in them, so its age is the newest launch's, not the last run's."""
     now = utcnow()
-    core = ("nordnet", "newsweb", "fi-insider", "fi-short", "no-short")
-    return [s["source"] for s in statuses if s["source"] in core and (not s["last_ok"] or now - s["last_ok"] > max_age)]
+    return [s["source"] for s in statuses if _stale(s, now, max_age)]
+
+
+def _stale(status: dict[str, Any], now: datetime, max_age: timedelta) -> str | None:
+    """Why the source's data is too old, in Norwegian for the Data page; None when it is not."""
+    if status["source"] in CORE and (not status["last_ok"] or now - status["last_ok"] > max_age):
+        return f"Ingen vellykket kjøring på over {max_age.days} dager"
+    if status["source"] == "pumpfun" and status["last_run"] is not None:
+        newest = status.get("newest_launch")
+        if pumpfun.discovery_stale(newest, now):
+            hours = round(pumpfun.STALE_AFTER.total_seconds() / 3600)
+            return f"Ingen ny lansering funnet på over {hours} timer" if newest else "Ingen lanseringer funnet ennå"
+    return None
 
 
 def signals(store: Store) -> dict[str, list[dict[str, Any]]]:

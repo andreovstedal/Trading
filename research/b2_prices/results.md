@@ -8,7 +8,7 @@ Pre-registered: the book vs the index blend, momentum's direction, turnover, cos
 
 - **Universe:** 1260 shares (293 Oslo, 967 Stockholm); Yahoo has 1230, 389 from early 2012. Eligible: quoted price ≥ 5 NOK (close × later splits), 12 months of prices, 12-month rise ≤ 300 %, volume on ≥ 10 of 20 sessions, median turnover ≥ 1.875 mill. NOK, one share class per issuer; no market-cap or P/E filter.
 - **Score** (`scoring.py`): mom = (1 + r₁₂ₘ)/(1 + r₁ₘ) − 1; vol = sd(log total returns, last 61 closes) × √252; ranks within country; score = mean(rank_mom, 1 − rank_vol).
-- **Book:** signal at the month-end close, trade at the next opening (the paper account: a trading day later); top 12 bought, kept while ≤ 24.
+- **Book:** signal at the month-end close, trade at the next opening (the paper account: a trading day later); top 12 bought, kept while ≤ 24. Eligible stocks at the year ends: 109 (March 2013) to 347 (December 2025), mean 231, so 24 was about 12 % of them on average (lekepenger-2's 24 of 264 on 2 November 2026: 9.1 %).
 - **Costs:** `paper.costs` plus an EDGE half-spread (`bidask.edge(sign=True)`, 63 days, negatives as 0, cap 5 %).
 - **Statistics:** a year = 12 × mean monthly excess; SE = 12 × sd/√n; t = mean/(sd/√n).
 
@@ -46,6 +46,7 @@ Spearman per month and country vs the next month's return from the next opening;
 - Net excess over the index blend +0.7 % a year (t 0.26): not distinguishable from zero. An observed edge needs about 5.4 % a year for t = 2; a true edge below about 7.5 % is missed more often than 1 time in 5.
 - Momentum's direction is positive (59 % of months above zero); Stockholm alone: t 1.70.
 - *Exploratory:* net vs index 2013–2019 +2.6 % (t 0.73), 2020–2026 −1.2 % (t −0.31). Score quintiles (EW gross, best first): 18.6 %, 17.0 %, 17.5 %, 14.3 %, 5.1 %.
+- *Exploratory, in results.json since 8 October 2026 but first reported here on 30 December:* the same book with at most 3 stocks from one Yahoo sector (`net, sector cap 3`) made 12.5 % a year against 14.3 %, +0.2 % over its index blend against +0.7 % (its country mix had a weaker index), with costs of 3.9 % against 3.3 % and a worst fall of −23.2 % against −18.0 %; its tracking error was lower, 9.4 % against 9.9 %. Model v4 adopted the cap the next day as a risk preference, not on this result.
 
 ## Repairs and gaps
 

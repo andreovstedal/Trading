@@ -38,7 +38,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
 from .. import crypto, jobs, pumpfun, scheduler, text
-from ..advisor import MODEL_VERSION, Policy, paper, recommend
+from ..advisor import MODEL_VERSION, Policy, coverage, paper, recommend
 from ..advisor import evaluate as evaluation
 from ..advisor.scoring import PARAMS
 from ..http import PoliteClient
@@ -157,7 +157,21 @@ def create_app(db: str | None = None) -> FastAPI:
                               "krypto": {"json": "/krypto/export.json", "csv": "/krypto/export.csv"},
                               "pumpfun": {"analysis_json": "/pumpfun/export-analyse.json", "csv": "/pumpfun/export.csv",
                                           "json": "/pumpfun/export.json (large: every launch)"}},
+                "coverage": "/api/coverage (the play-money account's theme coverage per country now, and its "
+                            "rebalance as if decided now; reads only)",
                 "sources": queries.source_status(store)}
+        return Response(exports.to_json(body), media_type="application/json")
+
+    @app.get("/api/coverage")
+    def api_coverage() -> Response:
+        """The share of the eligible stocks with each theme, per country, as the account deciding tonight would
+        score them now; the stocks without a volatility and their price history; the same for its last rebalance;
+        and that account's rebalance as if decided now (``paper.preview``). Reads only: nothing is stored."""
+        now = queries.utcnow()
+        rule = {"low_vol_min_coverage": PARAMS["low_vol_min_coverage"],
+                "volatility_window_days": coverage.VOLATILITY_WINDOW.days,
+                "volatility_min_returns": coverage.VOLATILITY_MIN_RETURNS}
+        body = {"now": now, "model_version": MODEL_VERSION, "rule": rule, **paper.preview(store, now)}
         return Response(exports.to_json(body), media_type="application/json")
 
     @app.get("/login", response_class=HTMLResponse)

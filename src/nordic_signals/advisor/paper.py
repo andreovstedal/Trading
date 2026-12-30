@@ -15,13 +15,19 @@ of at least 20 000 NOK), the way a customer of Nordnet in Norway would trade the
   also pay 0.25 % on each automatic currency exchange, buying and selling.
 * **Dividends** are credited on the ex-date, from Yahoo's dividend events; Swedish ones after 15 % withholding
   tax (the tax treaty's rate for a Norwegian resident). An ASK pays no Norwegian tax on them.
+* **Splits** (Yahoo's split events, ``advisor.splits``): from the ex-date a holding has numerator / denominator
+  shares for each one, at the same cost, as Nordnet's prices fall by that ratio. Nordnet holds whole shares: a
+  fraction left over (a reverse split, or 3:2) is paid out in cash at the ex-date's closing price, without fees, and
+  takes its part of the cost with it. An order decided before an ex-date and filled on or after it has its shares
+  converted the same way. Yahoo's prices and dividends are turned back into the prices as traded each day.
 * **Value.** Positions are valued at each day's closing price, as Nordnet's account overview does: the cost of
   selling is paid when a position is sold. While a market is open, and for an hour after, the stocks the account
   holds or has orders for are fetched from Yahoo every half hour (``watched_symbols``): the morning's orders fill at
   the opening price soon after 09:00, and the account is valued at the latest prices, then the closing auction's,
   until Nordnet's evening snapshot replaces them.
 
-The long-term part is rebalanced once a month, on the first trading evening: holdings the advisor still ranks
+The long-term part is rebalanced on the first trading evening of a month: every month for the first account, and
+in January, April, July and October for the second (``Version.rebalance_months``). Holdings the advisor still ranks
 among the best 2 × 12 eligible stocks stay, the rest are sold, and the best-ranked stocks it does not hold are
 bought until it holds 12, at most 3 from one sector (the research report's buy/hold spread: stricter to enter than
 to stay, so turnover and courtage stay low). That evening's recommendation is logged like any other, so the track
@@ -37,6 +43,7 @@ corrects the history. A change to the rules is a new version.
 
 from __future__ import annotations
 
+import logging
 import math
 from bisect import bisect_right
 from collections import defaultdict
@@ -50,13 +57,16 @@ from sqlalchemy import func, insert, select
 from ..collectors.base import NORDIC_TZ
 from ..collectors.yahoo import EXCHANGE_SUFFIX, yahoo_symbol
 from ..store import Store, utcnow
-from . import recommend
+from . import coverage, recommend
 from .allocation import MAX_SHORT_POSITIONS, SHORT_HORIZON_DAYS, Policy, short_sleeve
 from .features import build_features, trading_day
 from .recommend import FX_PAIRS, load_fx
-from .scoring import MODEL_VERSION, PARAMS, score_stocks
+from .scoring import MODEL_VERSION, PARAMS, Scored, score_stocks
+from .splits import Split, load_splits, split_factor, yahoo_factor
 
-ORIGIN = "lekepenger"  # recommendations.origin of the account's monthly recommendations
+log = logging.getLogger(__name__)
+
+ORIGIN = "lekepenger"  # recommendations.origin of the account's rebalance recommendations
 START = 500_000.0  # NOK
 
 
@@ -77,7 +87,9 @@ VERSIONS = (
              "short_paper_only": False, "ask_only": False, "countries": ("NO", "SE")},
             about="90 % langsiktig og 10 % i kortsiktige signaler, modell v2 til v4"),
     # The backtests (research/RESULTS-2026-10.md): no short-term signal earned its costs, so they are only
-    # followed on paper; the account holds shares an ASK can hold, as the dividends already assume. B4
+    # followed on paper; the account holds shares an ASK can hold, as the dividends already assume: on a regulated
+    # market only (``Stock.ask_exclusion``). From income year 2027 an ASK may also hold shares on a multilateral
+    # trading facility; the account keeps the narrower rule, so its rules stay as they started. B4
     # (research/b4_turnover/): checking the long-term part quarterly kept the return and cut the costs.
     Version("lekepenger-2", date(2026, 11, 2),
             {"long_pct": 100.0, "short_pct": 0.0, "cash_pct": 0.0, "max_positions": 12, "min_position": 20_000.0,
@@ -130,29 +142,32 @@ class Market:
     opens: time
     closes: time
     holidays: frozenset[date]
-    half_days: frozenset[date]  # close at HALF_DAY_CLOSE
+    half_days: frozenset[date]
+    half_day_closes: time  # when a half day closes: its closing auction's end, as ``closes``
 
 
 def _dates(text: str) -> frozenset[date]:
     return frozenset(date.fromisoformat(d) for d in text.split())
 
 
-HALF_DAY_CLOSE = time(13, 0)
-# Norwegian time; the two markets share a time zone. Holidays and half days from Euronext's calendar for Oslo in
-# 2026 and Nasdaq's for Stockholm (nasdaq.com/european-market-activity/trading-hours); Oslo's 2027 dates are
-# Nasdaq's Norwegian calendar, as Euronext had not published 2027 by October 2026. Add each new year's dates.
+# Norwegian time; the two markets share a time zone. Holidays and half days from Euronext's calendar for Oslo
+# (euronext.com/en/trade/trading-hours-holidays; 2027's checked 30 December 2026, with the half day's 13:10 close
+# for shares) and Nasdaq's for Stockholm (nasdaq.com/european-market-activity/trading-hours; 2027's as Cboe Europe's
+# holiday table lists them). Yahoo's intraday bars for Stockholm stop at 13:00 on some full days (23 December 2026,
+# the day before Midsummer Eve), but its daily bars and Nordnet's closes show them trading until 17:30: not half
+# days. Add each new year's dates (a test fails from 1 October until next year's are in).
 MARKETS = {
     "NO": Market("Oslo Børs", time(9, 0), time(16, 25),
                  _dates("2026-01-01 2026-04-02 2026-04-03 2026-04-06 2026-05-01 2026-05-14 2026-05-25 2026-12-24"
                         " 2026-12-25 2026-12-31 2027-01-01 2027-03-25 2027-03-26 2027-03-29 2027-05-06 2027-05-17"
                         " 2027-12-24 2027-12-31"),
-                 _dates("2026-04-01 2027-03-24")),
+                 _dates("2026-04-01 2027-03-24"), time(13, 10)),
     "SE": Market("Nasdaq Stockholm", time(9, 0), time(17, 30),
                  _dates("2026-01-01 2026-01-06 2026-04-03 2026-04-06 2026-05-01 2026-05-14 2026-06-19 2026-12-24"
                         " 2026-12-25 2026-12-31 2027-01-01 2027-01-06 2027-03-26 2027-03-29 2027-05-06 2027-06-25"
                         " 2027-12-24 2027-12-31"),
                  _dates("2026-01-05 2026-04-02 2026-04-30 2026-05-13 2026-10-30 2027-01-05 2027-03-25 2027-04-30"
-                        " 2027-05-05 2027-11-05")),
+                        " 2027-05-05 2027-11-05"), time(13, 0)),
 }
 
 
@@ -161,7 +176,7 @@ def trading_hours(country: str, day: date) -> tuple[datetime, datetime] | None:
     market = MARKETS[country]
     if day.weekday() >= 5 or day in market.holidays:
         return None
-    closes = HALF_DAY_CLOSE if day in market.half_days else market.closes
+    closes = market.half_day_closes if day in market.half_days else market.closes
     return datetime.combine(day, market.opens, NORDIC_TZ), datetime.combine(day, closes, NORDIC_TZ)
 
 
@@ -267,13 +282,19 @@ def account(store: Store, now: datetime | None = None, version: Version | None =
         return _summary(version, START, {}, [], [], [], [], [], [], _closes({}), {}, [])
     since = min(o["decided_on"] for o in orders)
     stocks = {o["instrument_id"]: o for o in orders}
-    prices = _prices(store, stocks, since)
+    splits = _splits(store, stocks, since)
+    prices = _prices(store, stocks, since, splits=splits)
     if ends is not None:
         prices = {i: {d: p for d, p in series.items() if d < ends} for i, series in prices.items()}
-    close = _closes(prices)
+    close = _closes(prices, splits)
     latest = max((d for series in prices.values() for d in series), default=since)
     fx = _fx(store)
-    dividends = _dividends(store, stocks, since)
+    dividends = _dividends(store, stocks, since, splits=splits)
+    # A day's splits before its dividends: a dividend with the split's ex-date is paid on the new shares (Yahoo's
+    # amount for it is on their basis, ``_dividends``).
+    actions = sorted([*((s.ex_date, 0, i, s) for i, events in splits.items() for s in events),
+                      *((ex_date, 1, i, (amount, currency)) for ex_date, i, amount, currency in dividends)],
+                     key=lambda a: a[:2])
 
     by_day: dict[date, list[dict[str, Any]]] = defaultdict(list)
     pending, lapsed = [], []
@@ -287,19 +308,28 @@ def account(store: Store, now: datetime | None = None, version: Version | None =
         else:
             pending.append(o)
 
-    cash, holdings, trades, received, history = START, {}, [], [], []
+    cash, holdings, trades, received, adjusted, history = START, {}, [], [], [], []
     paid_through: date = since
-    yardstick = _Yardstick(_indexes(store), fx)
+    yardstick = _Yardstick(_indexes(store), fx, since)
     for day in sorted({d for series in prices.values() for d in series if d > since}):
-        for ex_date, instrument_id, amount, currency in dividends:
+        for ex_date, kind, instrument_id, event in actions:
             lot = holdings.get(instrument_id)
-            if paid_through < ex_date <= day and lot is not None:
-                gross = lot.shares * amount * (_rate(fx, currency, day) or 0.0)
-                tax = gross * SE_DIVIDEND_TAX if lot.order["country"] == "SE" else 0.0
-                cash += gross - tax
-                received.append({"day": ex_date, "instrument_id": instrument_id, "name": lot.order["name"],
-                                 "symbol": lot.order["symbol"], "shares": lot.shares, "per_share": amount,
-                                 "currency": currency, "nok": gross - tax, "tax": tax})
+            if not paid_through < ex_date <= day or lot is None:
+                continue
+            if kind == 0:  # a split
+                unit = close(instrument_id, ex_date) * (_rate(fx, lot.order["currency"], ex_date) or 0.0)
+                adjusted.append(_split(lot, event, ex_date, unit))
+                cash += adjusted[-1]["nok"]
+                if lot.shares == 0:  # a reverse split left less than a share: all of it paid out
+                    del holdings[instrument_id]
+                continue
+            amount, currency = event
+            gross = lot.shares * amount * (_rate(fx, currency, day) or 0.0)
+            tax = gross * SE_DIVIDEND_TAX if lot.order["country"] == "SE" else 0.0
+            cash += gross - tax
+            received.append({"day": ex_date, "instrument_id": instrument_id, "name": lot.order["name"],
+                             "symbol": lot.order["symbol"], "shares": lot.shares, "per_share": amount,
+                             "currency": currency, "nok": gross - tax, "tax": tax})
         paid_through = day
         for o in sorted(by_day.get(day, []), key=_turn):
             opening, closing = prices[o["instrument_id"]][day]
@@ -308,6 +338,7 @@ def account(store: Store, now: datetime | None = None, version: Version | None =
             if rate is None:
                 lapsed.append({**o, "status": f"Ikke utført: mangler valutakurs for {o['currency']}"})
                 continue
+            planned = _planned(o, splits.get(o["instrument_id"]), day)
             if o["side"] == "sell":
                 lot = holdings.pop(o["instrument_id"], None)
                 if lot is None:
@@ -316,17 +347,17 @@ def account(store: Store, now: datetime | None = None, version: Version | None =
                 value = lot.shares * price * rate
                 courtage, exchange = costs(value, o["currency"])
                 cash += value - courtage - exchange
-                yardstick.sold(o["country"], yardstick.held_value(lot, close))
+                yardstick.sold(o["country"], yardstick.held_value(lot, close, day))
                 trades.append(_trade(o, day, lot.shares, price, rate, value, courtage, exchange, opening is None,
-                                     result=value - courtage - exchange - lot.cost, lot=lot))
+                                     result=value - courtage - exchange - lot.cost, lot=lot, planned=planned))
             elif o["instrument_id"] in holdings:
                 lapsed.append({**o, "status": "Ikke kjøpt: aksjen var allerede i beholdningen"})
             else:
-                shares = _affordable(o["shares"], price * rate, o["currency"], cash)
+                shares = _affordable(planned, price * rate, o["currency"], cash)
                 if shares == 0:
                     lapsed.append({**o, "status": "Ikke kjøpt: ikke nok penger"})
                     continue
-                if shares < CUT_KEEPS * o["shares"] and shares * price * rate < version.policy["min_position"]:
+                if shares < CUT_KEEPS * planned and shares * price * rate < version.policy["min_position"]:
                     smallest = f"{version.policy['min_position']:,.0f}".replace(",", " ")
                     lapsed.append({**o, "status": f"Ikke kjøpt: pengene som var igjen ved åpningen, ga en posisjon "
                                                   f"under {smallest} NOK"})
@@ -336,13 +367,39 @@ def account(store: Store, now: datetime | None = None, version: Version | None =
                 cash -= value + courtage + exchange
                 yardstick.bought(o["country"], value + courtage + exchange)
                 holdings[o["instrument_id"]] = Lot(o, shares, value + courtage + exchange, day)
-                trades.append(_trade(o, day, shares, price, rate, value, courtage, exchange, opening is None))
+                trades.append(_trade(o, day, shares, price, rate, value, courtage, exchange, opening is None,
+                                     planned=planned))
         worth = sum(lot.shares * close(i, day) * (_rate(fx, lot.order["currency"], day) or 0.0)
                     for i, lot in holdings.items())
         history.append((day, cash + worth, cash))
         yardstick.close(day, holdings, close, cash + worth)
     return _summary(version, cash, holdings, trades, received, history, pending, lapsed, orders, close, fx,
-                    yardstick.history)
+                    yardstick.history, adjusted)
+
+
+def _split(lot: Lot, split: Split, day: date, unit: float) -> dict[str, Any]:
+    """Applies ``split`` to ``lot`` on its ex-date ``day``: numerator / denominator shares for each, at the same cost.
+    Nordnet holds whole shares, so a fraction left over is paid out in cash at ``unit`` (NOK per new share: the
+    ex-date's closing price) and takes its part of the cost with it. Returns what happened, for the record."""
+    before, exact = lot.shares, lot.shares * split.ratio
+    whole = math.floor(exact + 1e-9)
+    fraction = exact - whole if exact - whole > 1e-9 else 0.0
+    if fraction:
+        lot.cost *= whole / exact
+    lot.shares = whole
+    o = lot.order
+    return {"day": day, "instrument_id": o["instrument_id"], "name": o["name"], "symbol": o["symbol"],
+            "ratio": split.ratio, "shares_before": before, "shares": whole, "fraction": fraction,
+            "nok": fraction * unit}
+
+
+def _planned(o: dict[str, Any], splits: list[Split] | None, day: date) -> int:
+    """The shares an order planned, on the basis of ``day``, when it fills: one decided before a split's ex-date
+    and filled on or after it planned its shares at the price before the split."""
+    if not splits:
+        return o["shares"]
+    ratio = split_factor(splits, o["decided_on"], day)
+    return o["shares"] if ratio == 1.0 else math.floor(o["shares"] * ratio + 1e-9)
 
 
 def _turn(o: dict[str, Any]) -> tuple:
@@ -353,8 +410,8 @@ def _turn(o: dict[str, Any]) -> tuple:
 
 
 def _summary(version: Version, cash: float, holdings: dict[int, Lot], trades: list, received: list, history: list,
-             pending: list, lapsed: list, orders: list, close: Callable[[int, date], float], fx: dict,
-             yardstick: list[tuple[date, float]]) -> dict[str, Any]:
+             pending: list, lapsed: list, orders: list, close: Callable[..., float], fx: dict,
+             yardstick: list[tuple[date, float]], adjusted: list | None = None) -> dict[str, Any]:
     latest = history[-1][0] if history else None
     positions = []
     for instrument_id, lot in holdings.items():
@@ -374,7 +431,8 @@ def _summary(version: Version, cash: float, holdings: dict[int, Lot], trades: li
         "equity": equity,
         "result": equity / START - 1, "valued_on": latest,
         "positions": sorted(positions, key=lambda p: (p["sleeve"] != "long", -p["value"])),
-        "trades": trades, "dividends": received, "pending": pending, "lapsed": lapsed, "orders": orders,
+        "trades": trades, "dividends": received, "splits": adjusted or [], "pending": pending, "lapsed": lapsed,
+        "orders": orders,
         "history": history,
         "courtage": sum(t["courtage"] for t in trades), "exchange": sum(t["exchange"] for t in trades),
         "dividends_nok": sum(d["nok"] for d in received),
@@ -399,22 +457,25 @@ class _Yardstick:
     """The same money in the indexes (``INDEXES``), at the same times as the account: what it held at a close earns
     its market's index from that close, what it bought at an opening from that opening, and what it sold at an
     opening the index's move up to it. Each market in its own index, in NOK; cash earns nothing, as in the account.
-    A day whose index is missing is left out, and the next day's index move covers it."""
+    A trading day with a market's index missing is left out, its trades counted as made at the last close: the next
+    day measures every market from that last valued close, so neither market's move on the left-out day is lost.
+    Before the first close the last close is the evening of the account's first decision (``since``), so a left-out
+    first day of trading loses neither market's move either."""
 
     def __init__(self, indexes: dict[str, dict[date, tuple[float | None, float]]],
-                 fx: dict[str, list[tuple[date, float]]]):
+                 fx: dict[str, list[tuple[date, float]]], since: date):
         self.indexes, self.fx = indexes, fx
         self.value, self.equity = START, START  # the yardstick, and the account, at the last close
         self.exposure: dict[str, float] = {}  # NOK per market at the last close
         self.sales: dict[str, float] = defaultdict(float)  # today's sales, at the last close's value
         self.purchases: dict[str, float] = defaultdict(float)  # today's purchases, NOK spent
-        self.last: date | None = None
+        self.last = since  # the last close: the first decision's evening until a day is valued
         self.history: list[tuple[date, float]] = []
 
-    def held_value(self, lot: Lot, close: Callable[[int, date], float]) -> float:
-        if self.last is None:
-            return 0.0
-        return lot.shares * close(lot.order["instrument_id"], self.last) * (
+    def held_value(self, lot: Lot, close: Callable[..., float], day: date) -> float:
+        """What ``lot``, sold on ``day``, was worth at the last close: its last closing price on ``day``'s basis, so a
+        split in between does not move it."""
+        return lot.shares * close(lot.order["instrument_id"], self.last, day) * (
             _rate(self.fx, lot.order["currency"], self.last) or 0.0)
 
     def sold(self, country: str, value: float) -> None:
@@ -423,7 +484,7 @@ class _Yardstick:
     def bought(self, country: str, spent: float) -> None:
         self.purchases[country] += spent
 
-    def close(self, day: date, holdings: dict[int, Lot], close: Callable[[int, date], float], equity: float) -> None:
+    def close(self, day: date, holdings: dict[int, Lot], close: Callable[..., float], equity: float) -> None:
         moves = {c: self._moves(c, day) for c in {*self.exposure, *self.purchases} if c in INDEXES}
         if not self.indexes or any(m is None for m in moves.values()):
             # Left out: the yardstick keeps its last close's split, with the day's trades in it, until the next
@@ -449,7 +510,9 @@ class _Yardstick:
 
     def _moves(self, country: str, day: date) -> tuple[float, float, float] | None:
         """The index's move in NOK from the last close to today's close, to today's opening, and from the opening
-        to the close; nothing moved on a day its market was shut; None if a trading day's index is missing."""
+        to the close; nothing moved on a day its market was shut; None if a trading day's index is missing. The last
+        close is the one the yardstick was last valued at, not the index's own previous bar: after a day left out
+        for the other market's missing index, that bar would leave out this market's move on the day."""
         series = self.indexes.get(country, {})
         today = series.get(day)
         if today is None:
@@ -459,12 +522,15 @@ class _Yardstick:
         before = [d for d in series if d < day]
         if rate is None or not before:
             return None
-        then = max(before)
+        # The index's level at the last valued close (before the first, the first decision's evening), with the rate
+        # of its day; for an index whose history starts after it, its previous bar.
+        valued = [d for d in before if d <= self.last]
+        then = max(valued or before)
         then_rate = 1.0 if currency == "NOK" else _rate(self.fx, currency, then)
         if then_rate is None:
             return None
         base = series[then][1] * then_rate
-        opening = today[0] or series[then][1]  # no opening price: as if it opened where it closed
+        opening = today[0] or series[max(before)][1]  # no opening price: as if it opened where it last closed
         return today[1] * rate / base - 1, opening * rate / base - 1, today[1] / opening - 1
 
 
@@ -485,11 +551,12 @@ def _indexes(store: Store) -> dict[str, dict[date, tuple[float | None, float]]]:
 
 
 def _trade(o: dict[str, Any], day: date, shares: int, price: float, rate: float, value: float, courtage: float,
-           exchange: float, at_close: bool, *, result: float | None = None, lot: Lot | None = None) -> dict[str, Any]:
+           exchange: float, at_close: bool, *, result: float | None = None, lot: Lot | None = None,
+           planned: int | None = None) -> dict[str, Any]:
     total = value - courtage - exchange if o["side"] == "sell" else -(value + courtage + exchange)
     opens = MARKETS[o["country"]].opens if o["country"] in MARKETS else time(9, 0)
     return {"order_id": o["id"], "day": day, "at": datetime.combine(day, opens, NORDIC_TZ), "side": o["side"],
-            "planned": o["shares"],
+            "planned": o["shares"] if planned is None else planned,  # after a split since the evening, converted
             "sleeve": o["sleeve"], "instrument_id": o["instrument_id"], "symbol": o["symbol"], "name": o["name"],
             "country": o["country"], "currency": o["currency"], "shares": shares, "price": price, "fx_rate": rate,
             "value": value, "courtage": courtage, "exchange": exchange, "cash": total, "reason": o["reason"],
@@ -511,14 +578,21 @@ def _affordable(shares: int, unit: float, currency: str | None, cash: float) -> 
     return max(n, 0)
 
 
-def _closes(prices: dict[int, dict[date, tuple]]) -> Callable[[int, date], float]:
-    """A stock's latest closing price on or before a day: one that did not trade kept its price."""
+def _closes(prices: dict[int, dict[date, tuple]],
+            splits: dict[int, list[Split]] | None = None) -> Callable[..., float]:
+    """A stock's latest closing price on or before a day: one that did not trade kept its price. It is on the basis of
+    ``basis`` (that day by default): a split after the price's day, up to ``basis``, divides it by its ratio, and
+    one after ``basis``, up to the price's day, multiplies it."""
     index = {i: (sorted(series), [series[d][1] for d in sorted(series)]) for i, series in prices.items()}
+    splits = splits or {}
 
-    def close(instrument_id: int, day: date) -> float:
+    def close(instrument_id: int, day: date, basis: date | None = None) -> float:
         days, values = index.get(instrument_id, ([], []))
         k = bisect_right(days, day)
-        return values[k - 1] if k else 0.0
+        if not k:
+            return 0.0
+        events = splits.get(instrument_id)
+        return values[k - 1] / split_factor(events, days[k - 1], basis or day) if events else values[k - 1]
     return close
 
 
@@ -558,11 +632,14 @@ def finished(store: Store, now: datetime | None = None) -> list[dict[str, Any]]:
     return out
 
 
-def _prices(store: Store, stocks: dict[int, dict[str, Any]], since: date,
-            until: date | None = None) -> dict[int, dict[date, tuple]]:
-    """(opening, closing) price per stock and trading day: Nordnet's snapshots after the close, as the advisor uses,
-    with Yahoo's daily bars for days without one (a missed evening) and for a missing opening price. From ``since``,
-    and up to about ``until`` if given (a day or two more may come along)."""
+def _prices(store: Store, stocks: dict[int, dict[str, Any]], since: date, until: date | None = None, *,
+            splits: dict[int, list[Split]] | None = None) -> dict[int, dict[date, tuple]]:
+    """(opening, closing) price per stock and trading day, as traded that day: Nordnet's snapshots after the close,
+    as the advisor uses, with Yahoo's daily bars for days without one (a missed evening) and for a missing opening
+    price. Yahoo's are adjusted for the splits it knew of when they were fetched, and are turned back
+    (``splits.yahoo_factor``; the stocks' ``splits`` since ``since``, read if not given). From ``since``, and up to
+    about ``until`` if given (a day or two more may come along)."""
+    splits = _splits(store, stocks, since) if splits is None else splits
     out: dict[int, dict[date, tuple]] = defaultdict(dict)
     t = store.table("nordnet_observations")
     start = datetime.combine(since, time(0), NORDIC_TZ)
@@ -583,10 +660,13 @@ def _prices(store: Store, stocks: dict[int, dict[str, Any]], since: date,
     if end is not None:
         daily.append(bars.c.ts < int(end.timestamp()))
     yahoo: dict[tuple[int, date], tuple] = {}
-    for r in store.query(select(bars.c.symbol, bars.c.ts, bars.c.open, bars.c.close).where(*daily)
-                         .order_by(bars.c.last_seen_at, bars.c.ts)):  # of a day's rows, the one seen last
+    for r in store.query(select(bars.c.symbol, bars.c.ts, bars.c.open, bars.c.close, bars.c.last_seen_at)
+                         .where(*daily).order_by(bars.c.last_seen_at, bars.c.ts)):  # of a day's rows, the one seen last
         if r["close"]:
-            yahoo[symbols[r["symbol"]], datetime.fromtimestamp(r["ts"], NORDIC_TZ).date()] = (r["open"], r["close"])
+            instrument_id, day = symbols[r["symbol"]], datetime.fromtimestamp(r["ts"], NORDIC_TZ).date()
+            raw = yahoo_factor(splits.get(instrument_id, ()), day, r["last_seen_at"])
+            yahoo[instrument_id, day] = ((r["open"], r["close"]) if raw == 1.0
+                                         else (r["open"] and r["open"] * raw, r["close"] * raw))
     for (instrument_id, day), (opening, closing) in yahoo.items():
         seen = out[instrument_id].get(day)
         if seen is None:
@@ -617,15 +697,20 @@ def _fx(store: Store) -> dict[str, list[tuple[date, float]]]:
 SAME_DIVIDEND = timedelta(days=10)  # a dividend Yahoo re-dates is stored again under its new date
 
 
-def _dividends(store: Store, stocks: dict[int, dict[str, Any]], since: date) -> list[tuple[date, int, float, str]]:
-    """The stocks' dividends since ``since``. An event Yahoo moved to another date is stored twice: of two within
-    ``SAME_DIVIDEND`` of each other with about the same amount, the one seen last counts."""
+def _dividends(store: Store, stocks: dict[int, dict[str, Any]], since: date, *,
+               splits: dict[int, list[Split]] | None = None) -> list[tuple[date, int, float, str]]:
+    """The stocks' dividends since ``since``, per share as traded on the ex-date: Yahoo adjusts an amount for a later
+    split once it knows of it, as it does its prices (``_prices``). An event Yahoo moved to another date is stored
+    twice: of two within ``SAME_DIVIDEND`` of each other with about the same amount, the one seen last counts."""
     symbols = {yahoo_symbol(s["symbol"], s["country"]): (i, s["currency"]) for i, s in stocks.items()
                if s["symbol"] and s["country"] in EXCHANGE_SUFFIX}
+    splits = _splits(store, stocks, since) if splits is None else splits
     d = store.table("dividends")
-    rows = store.query(select(d.c.symbol, d.c.ex_date, d.c.amount, d.c.currency)
-                       .where(d.c.symbol.in_(list(symbols)), d.c.ex_date > since, d.c.amount > 0)
-                       .order_by(d.c.last_seen_at.desc(), d.c.ts.desc()))
+    rows = [{**r, "amount": r["amount"] * yahoo_factor(splits.get(symbols[r["symbol"]][0], ()), r["ex_date"],
+                                                       r["last_seen_at"])}
+            for r in store.query(select(d.c.symbol, d.c.ex_date, d.c.amount, d.c.currency, d.c.last_seen_at)
+                                 .where(d.c.symbol.in_(list(symbols)), d.c.ex_date > since, d.c.amount > 0)
+                                 .order_by(d.c.last_seen_at.desc(), d.c.ts.desc()))]
     kept: list[dict[str, Any]] = []
     for r in rows:
         if not any(k["symbol"] == r["symbol"] and abs(k["ex_date"] - r["ex_date"]) <= SAME_DIVIDEND
@@ -633,6 +718,12 @@ def _dividends(store: Store, stocks: dict[int, dict[str, Any]], since: date) -> 
             kept.append(r)
     return sorted((r["ex_date"], symbols[r["symbol"]][0], r["amount"], r["currency"] or symbols[r["symbol"]][1])
                   for r in kept)
+
+
+def _splits(store: Store, stocks: dict[int, dict[str, Any]], since: date) -> dict[int, list[Split]]:
+    """The stocks' splits with an ex-date after ``since``, oldest first (``splits.load_splits``)."""
+    return load_splits(store, {yahoo_symbol(s["symbol"], s["country"]): i for i, s in stocks.items()
+                               if s["symbol"] and s["country"] in EXCHANGE_SUFFIX}, since)
 
 
 # The evening's decisions
@@ -715,19 +806,111 @@ def decide(store: Store, now: datetime | None = None, *, scanner: Scanner = scan
     policy = Policy(account_value=state["equity"], **version.policy)
     tonight = scanner(store, policy, rebalance)
     later = _next(version)
-    # The trading days left before the next version takes over: a short-term trade needs SHORT_HOLD of them and
-    # an evening after to sell, so near the end its signals are only followed on paper.
-    left = None if later is None else max(len(market_days(c, today, later.first_evening - timedelta(days=1)))
-                                          for c in MARKETS)
+    # A short-term trade needs SHORT_HOLD trading days and an evening after to sell, so near the end its signals are
+    # only followed on paper.
+    left = _days_left(version, today)
     orders, notes = _plan(state, policy, tonight, rebalance, version.hold_rank,
                           short_ends=left is not None and left <= SHORT_HOLD)
     if left == 0:
         # Its orders would fill after the next version took over, when this account no longer counts.
         orders, notes = [], [f"Siste kveld for {version.name}: {later.name} tar over fra neste handelsdag, så "
                                  f"ingen ordrer ble lagt inn. Signalene er ført opp på papiret."]
+    if rebalance and tonight.recommendation_id is not None:
+        notes = notes + _coverage_notes(store, version, today, rec_id=tonight.recommendation_id)
     _save(store, version, today, now, rebalance, tonight, state, orders, notes)
     return {"ok": True, "account": version.name, "rebalance": rebalance, "orders": len(orders),
             "recommendation_id": tonight.recommendation_id, "notes": notes}
+
+
+def preview(store: Store, now: datetime | None = None, version: Version | None = None) -> dict[str, Any]:
+    """The rebalance the account (``version``, or the one deciding tonight) would make if it decided now: the
+    advisor's ranking as of now, planned by the same code as ``decide``, with the theme notes such an evening gets.
+    It reads only: no recommendation, order or evening is stored, so it can be looked at any time before a quarterly
+    decision (``/api/coverage``)."""
+    now = now or utcnow()
+    today = evening_of(now)
+    version = version or version_on(today)
+    state = account(store, now, version)
+    policy = Policy(account_value=state["equity"], **version.policy)
+    # Scored as recommend.run scores it for scan(), and read as scan() reads the stored lines back.
+    scored = score_stocks(build_features(store, now, policy.countries), load_fx(store, now),
+                          target_position=policy.target_position, ask_only=policy.ask_only)
+    picks = {s.stock.instrument_id: _pick(s) for s in scored}
+    signals, _ = short_sleeve(scored, policy)
+    candidates = sorted((replace(picks[s.stock.instrument_id], signal_type=s.signal, reason=s.description)
+                         for s in signals if s.direction > 0),
+                        key=lambda p: (p.signal_type != "buyback_start", -(p.score or 0)))
+    left = _days_left(version, today)
+    orders, notes = _plan(state, policy, Scan(None, list(picks.values()), candidates), True, version.hold_rank,
+                          short_ends=left is not None and left <= SHORT_HOLD)
+    if left == 0:  # as in decide: orders would fill after the next version took over
+        orders = []
+    covered = coverage.describe(scored, coverage.history(store, scored, now))
+    last = _last_rebalance(store, version, today)
+    selling = {o["instrument_id"] for o in orders if o["side"] == "sell"}
+    return {
+        "account": version.name, "asof": now, "rebalance_due_tonight": _rebalance_due(store, today, version),
+        "equity": state["equity"], "positions": policy.position_count, "target_position": policy.target_position,
+        "countries": list(policy.countries), "ask_only": policy.ask_only,
+        "coverage": covered,
+        "last_rebalance": None if last is None else {
+            **last, "coverage": coverage.stored(store, last["recommendation_id"])},
+        "notes": _coverage_notes(store, version, today, current=covered),
+        "orders": [{k: o[k] for k in ("side", "sleeve", "symbol", "name", "country", "shares", "rank", "score",
+                                      "reason")} for o in orders],
+        "plan_notes": notes,
+        "holdings": [{"symbol": p["symbol"], "name": p["name"],
+                      "rank": picks[p["instrument_id"]].rank if p["instrument_id"] in picks else None,
+                      "sold": p["instrument_id"] in selling}
+                     for p in state["positions"] if p["sleeve"] == "long"],
+    }
+
+
+def _pick(item: Scored) -> Pick:
+    """A scored stock as ``scan`` reads it back from the stored recommendation."""
+    s = item.stock
+    return Pick(s.instrument_id, s.symbol, s.name, s.country, s.currency, s.price, item.fx, item.eligible, item.rank,
+                item.score, item.exclusion, sector=s.features.get("sector"))
+
+
+def _days_left(version: Version, today: date) -> int | None:
+    """The trading days left before the next version takes over, or None if none is planned."""
+    later = _next(version)
+    return None if later is None else max(len(market_days(c, today, later.first_evening - timedelta(days=1)))
+                                          for c in MARKETS)
+
+
+def _coverage_notes(store: Store, version: Version, today: date, *, rec_id: int | None = None,
+                    current: coverage.Coverage | None = None) -> list[str]:
+    """A rebalance evening's notes on the themes: which counted in each country (recommendation ``rec_id``'s, or
+    ``current``), and what changed since the account's last rebalance, so the record can be split where the data,
+    not the stocks, moved the ranking (low volatility in Sweden, between 2 Nov 2026 and January 2027). A note must
+    never stop the evening's orders: if it fails, it is left out and the error logged."""
+    try:
+        current = current if current is not None else coverage.stored(store, rec_id)
+        if not current:
+            return []
+        notes = [coverage.summary_note(current)]
+        last = _last_rebalance(store, version, today)
+        if last is not None:
+            change = coverage.change_note(coverage.stored(store, last["recommendation_id"]), current,
+                                          last["decided_on"], last["recommendation_id"])
+            if change:
+                notes.append(change)
+        return notes
+    except Exception:
+        log.exception("the theme notes for %s on %s failed", version.name, today)
+        return []
+
+
+def _last_rebalance(store: Store, version: Version, before: date) -> dict[str, Any] | None:
+    """The account's latest rebalance evening before ``before`` with a recommendation, or None."""
+    d = store.table("paper_days")
+    rows = store.query(select(d.c.decided_on, d.c.recommendation_id)
+                       .where(d.c.account == version.name, d.c.rebalance.is_(True), d.c.decided_on < before,
+                              d.c.recommendation_id.is_not(None))
+                       .order_by(d.c.decided_on.desc()).limit(1))
+    return dict(rows[0]) if rows else None
 
 
 def _plan(state: dict[str, Any], policy: Policy, tonight: Scan, rebalance: bool,

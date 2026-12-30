@@ -52,6 +52,10 @@ def context(store: Store, periode: str = DEFAULT_PERIOD, now: datetime | None = 
     runs = [run for run in prices.runs if run[0] <= now]
     cards = _cards(a, prices, runs, now)
     tape = [{"symbol": c["symbol"], "price": c["price"], "day": c["day"]} for c in cards]
+    held_back = []  # the latest month each account left the pump.fun part without its top-up, and why
+    for name, book in (("hold", a), ("trend", rule)):
+        if check := next((c for c in reversed(book["checks"]) if c.get("note")), None):
+            held_back.append((ACCOUNTS[name], check))
     return {
         "version": version, "updated": updated, "fresh": updated is not None and now - updated < FRESH,
         "live_for": int(FRESH.total_seconds()), "now": now, "a": a, "rule": rule, "cards": cards,
@@ -61,7 +65,9 @@ def context(store: Store, periode: str = DEFAULT_PERIOD, now: datetime | None = 
         "chart": charts.account_chart(points, crypto.START, money=text.nok),
         "trades": a["trades"][::-1][:TRADE_ROWS], "checks": rule["checks"][::-1][:CHECK_ROWS],
         "held": sum(1 for c in rule["coins"] if c["units"]), "parts": crypto.PARTS, "kinds": KINDS, "sides": SIDES,
-        "rules": {"trend_days": crypto.TREND_DAYS, "tolerance": crypto.TOLERANCE, "pumpfun": crypto.PUMPFUN},
+        "rules": {"trend_days": crypto.TREND_DAYS, "tolerance": crypto.TOLERANCE, "pumpfun": crypto.PUMPFUN,
+                  "pump_pause_from": crypto.PUMP_PAUSE_FROM, "stake": pumpfun.PAPER_STAKE},
+        "held_back": held_back,
         "fees": {"trade": crypto.FEE, "sol_withdrawal": crypto.SOL_WITHDRAWAL, "withdrawal_share": crypto.WITHDRAWAL_SHARE},
     }
 
@@ -79,7 +85,8 @@ def _cards(a: dict[str, Any], prices: crypto.Prices, runs: list, now: datetime) 
     for c in [*a["coins"], {**a["pumpfun"], "symbol": "pump.fun", "name": "pump.fun", "part": "pumpfun",
                             "units": a["pumpfun"]["sol"], "price": a["pumpfun"]["sol_price"]}]:
         value_of = pump_value if c["part"] == "pumpfun" else (lambda run, m=c["market"]: crypto.mid_price(run[1][m]))
-        series = [(at, value_of((at, books)) / value_of(shown[0]) - 1) for at, books in shown] if shown else []
+        base = value_of(shown[0]) if shown else 0.0  # 0 for a pump.fun account worth nothing: no line to draw
+        series = [(at, value_of((at, books)) / base - 1) for at, books in shown] if base else []
         sign, *colors = AVATARS[c["symbol"]]
         what = "Verdien per SOL siden start" if c["part"] == "pumpfun" else "Kursen siden start"
         cards.append({**c, "initial": sign, "colors": colors, "day": _change(runs, value_of, now),
@@ -92,7 +99,8 @@ def _cards(a: dict[str, Any], prices: crypto.Prices, runs: list, now: datetime) 
 def _change(runs: list, value_of: Callable[[tuple], float], now: datetime) -> float | None:
     """The change over the last 24 hours, once there are prices from then."""
     k = bisect.bisect_right([at for at, _ in runs], now - DAY)
-    return value_of(runs[-1]) / value_of(runs[k - 1]) - 1 if k and runs else None
+    base = value_of(runs[k - 1]) if k and runs else 0.0
+    return value_of(runs[-1]) / base - 1 if base else None
 
 
 def thin(points: list[tuple], most: int) -> list[tuple]:
@@ -125,6 +133,7 @@ CSV_COLUMNS: tuple[tuple[str, Callable[[dict[str, Any]], Any], int | None], ...]
     ("Resultat (NOK)", lambda t: t["result"], 2),
     ("Resultat (%)", lambda t: None if t["result_pct"] is None else t["result_pct"] * 100, 2),
     ("Begrunnelse", lambda t: t["reason"], None),
+    ("pump.fun-delen sto stille", lambda t: t["pumpfun_stale"], None),
 )
 
 
@@ -169,7 +178,8 @@ def _meta(now: datetime) -> dict[str, Any]:
         "coins": [{"symbol": c.symbol, "name": c.name, "part": c.part, "weight": c.weight, "market": c.market,
                    "daily_closes": c.yahoo} for c in crypto.COINS],
         "pumpfun": {"weight": crypto.PUMPFUN, "follows": pumpfun.MAIN_ACCOUNT,
-                    "screen_version": pumpfun.SCREEN_VERSION},
+                    "screen_version": pumpfun.SCREEN_VERSION, "stake_sol": pumpfun.PAPER_STAKE,
+                    "stale_after_hours": pumpfun.STALE_AFTER.total_seconds() / 3600},
         "rules": {"trend_days": crypto.TREND_DAYS, "tolerance": crypto.TOLERANCE,
                   "main_account": "hold, decided by a pre-registered backtest (research/PREREGISTRATION.md, "
                                   "research/RESULTS-2026-10.md): no trading rule beat holding after costs and tax",
@@ -177,7 +187,13 @@ def _meta(now: datetime) -> dict[str, Any]:
                            "days, checked on Mondays at 00:00 UTC; hold: always held",
                   "rebalance": "first of each month at 00:00 UTC, for every coin held, the pump.fun part and the cash "
                                "of the coins not held (their share), unless within tolerance of its target; parts "
-                               "within it pay for or take the difference"},
+                               "within it pay for or take the difference",
+                  "pump_pause_from": crypto.PUMP_PAUSE_FROM,
+                  "pump_pause": "from pump_pause_from, a month decided while the followed pump.fun account cannot "
+                                "trade (cash below one stake, stake_sol, and no open positions, at its latest reading "
+                                "before the decision) buys nothing for the pump.fun part and sells nothing to pay for "
+                                "it: coins that would have paid are not sold, and spare money stays in cash. Selling "
+                                "from the part is unchanged. Earlier months topped it up regardless."},
         "fees": {"trade": crypto.FEE, "sol_withdrawal_sol": crypto.SOL_WITHDRAWAL,
                  "sol_bought_if_withdrawal_at_most": crypto.WITHDRAWAL_SHARE, "checked": "2026-10-05",
                  "source": "https://firi.com/no/priser"},
@@ -189,10 +205,18 @@ def _meta(now: datetime) -> dict[str, Any]:
                       "the average cost, fees and spread included.",
             "checks": "Every decision: start, week (the trend rule's Monday check) or month (rebalancing, with the "
                       "trend rule's check). views: each coin's latest daily close before the decision (USD, from "
-                      "Yahoo), its average over trend_days days and the gap; wanted: whether the account holds it.",
+                      "Yahoo), its average over trend_days days and the gap; wanted: whether the account holds it. "
+                      "A month that left the pump.fun part without a top-up it would have bought (rules.pump_pause; "
+                      "SOL is only sent when the withdrawal is at most sol_bought_if_withdrawal_at_most of it) has "
+                      "pumpfun_held_back, the NOK it would have put in, and note, why.",
             "equity": "The account's value at each price collection (every 15 minutes; hourly after a week): coins "
                       "at the middle of Firi's best bid and ask, and the pump.fun part's SOL.",
             "pumpfun": "The pump.fun part moves with the pump.fun page's main fake account (follows), in SOL, and "
-                       "with the price of SOL.",
+                       "with the price of SOL. Both accounts give it the same share, valued by the same index; each "
+                       "holds its own SOL in it. summary.pumpfun.stale: the part stands still now, because the "
+                       "followed account cannot trade (can_trade false: cash below stake_sol and no open "
+                       "positions, so it is only SOL) or because no launch newer than stale_after_hours has been "
+                       "found (newest_launch); stale_reasons says which, in Norwegian. A trade's pumpfun_stale is "
+                       "the same test when the trade was decided (null for the coins).",
         },
     }

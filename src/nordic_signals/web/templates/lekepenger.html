@@ -184,7 +184,7 @@
     <li><strong>Fordeling.</strong> {% if policy.short_pct %}{{ policy.long_pct | int }}&nbsp;% langsiktig og
       {{ policy.short_pct | int }}&nbsp;% kortsiktig{% else %}Hele beløpet langsiktig{% endif %}, ingen kontantdel.
       Inntil {{ policy.max_positions }} langsiktige aksjer, hver på minst {{ policy.min_position | nok }}{% if policy.ask_only %},
-      bare aksjer en aksjesparekonto kan eie{% endif %}.</li>
+      bare aksjer på regulerte markeder som en aksjesparekonto kan eie{% endif %}.</li>
     <li><strong>Langsiktig del.</strong> Ombalanseres første handelsdag {% if rebalance_months %}i
       {{ rebalance_months[:-1] | join(", ") }} og {{ rebalance_months[-1] }}, og den første dagen kontoen var i gang{% else %}hver måned{% endif %}: aksjer som fortsatt er blant de
       {{ rules.hold_rank }} beste, beholdes, resten selges, og de høyest rangerte den ikke eier, kjøpes til den har

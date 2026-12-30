@@ -6,7 +6,7 @@
   <div>
     <h1>Anbefaling nr. {{ rec.id }}</h1>
     <p class="muted">{{ rec.created_at | when }} · modell {{ rec.model_version }}
-      {% if rec.policy.ask_only %} · ASK (bare EØS-selskaper på regulerte markeder){% endif %}</p>
+      {% if rec.policy.ask_only %} · ASK (bare EØS-selskaper på regulerte markeder, strengere enn ASK-reglene fra 2027){% endif %}</p>
   </div>
   {% if rec.status == "done" %}<a class="button secondary" href="/recommendations/{{ rec.id }}/export.csv">Last ned CSV</a>{% endif %}
 </div>
@@ -178,7 +178,8 @@
     <strong>momentum</strong> (avkastning siste 12 måneder, uten den siste måneden), <strong>verdi</strong>
     ({% if v4 %}salg/kurs med to tredjedeler og bok/kurs med en tredjedel{% else %}resultatavkastning, bok/kurs og
     direkteavkastning{% endif %}), <strong>kvalitet</strong> (egenkapitalavkastning, anslått som P/B ÷ P/E) og
-    <strong>lav volatilitet</strong> (når minst halvparten av aksjene har 60 dager med kurshistorikk). Små
+    <strong>lav volatilitet</strong> (de daglige svingningene de siste 60 handelsdagene; teller i et land når minst halvparten
+    av de kvalifiserte aksjene der har minst 41 sluttkurser fra de siste 100 dagene). Små
     justeringer, begrenset til −0,15 og +0,08, legges til for {% if v4 %}innsidesalg i Sverige, meldinger om
     innsidehandel i Norge{% else %}innsidekjøp eller -salg, tilbakekjøpsprogrammer{% endif %} og offentliggjorte
     shortposisjoner.</p>

@@ -92,12 +92,16 @@ class Stock:
 
     @property
     def ask_exclusion(self) -> str | None:
-        """Why a Norwegian aksjesparekonto may not hold it, or None: it must be a share on a regulated market in a
-        company resident in the EEA (Skatteetaten; Nordnet checks the issuer's country). The ISIN's country stands
-        for the issuer's. A Swedish depository receipt (SDB, SDR) carries a Swedish ISIN for a foreign company, so
-        those are left out."""
+        """Why the ASK filter leaves it out, or None: it keeps shares on a regulated market in a company resident in
+        the EEA (Skatteetaten; Nordnet checks the issuer's country), the aksjesparekonto rule until 2026. From income
+        year 2027 (LOV-2026-12-21-95, skatteloven § 10-21) an ASK may also hold shares admitted to trading on a
+        multilateral trading facility (Euronext Growth, First North, Spotlight). The filter keeps the narrower rule:
+        lekepenger-2 runs on it (``Policy.ask_only``, as does the advisor's ASK option), and its rules must not change
+        in place; a wider universe would be a new account version. The ISIN's country stands for the issuer's. A
+        Swedish depository receipt (SDB, SDR) carries a Swedish ISIN for a foreign company, so those are left out."""
         if not self.is_regulated_market:
-            return "Ikke notert på regulert marked (ikke tillatt på ASK)"
+            return ("Ikke notert på regulert marked (ASK-filteret tar bare med regulerte markeder, selv om en ASK fra "
+                    "2027 også kan eie aksjer på Euronext Growth, First North o.l.)")
         if _DEPOSITORY_RECEIPT.search(f"{self.symbol} {self.name}"):
             return "Depotbevis for et utenlandsk selskap (ikke tillatt på ASK)"
         if not self.isin:

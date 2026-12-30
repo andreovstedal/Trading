@@ -31,6 +31,12 @@
       <span class="dot" aria-hidden="true"></span><span class="state">{{ "Live" if fresh else "Ikke live" }}</span>
       <span class="age">{% if updated %}· oppdatert {{ updated | ago }}{% else %}· ingen data ennå{% endif %}</span>
     </p>
+    {% if discovery_stale %}<p class="hint" id="pf-discovery-stale"><strong>Ingen nye lanseringer funnet siden
+      {{ newest_launch | when }}.</strong> Innsamlingen av nye tokens har stoppet, så målingen står stille; se
+      <a href="/data">Data</a>.</p>{% endif %}
+    {% if stuck %}<p class="hint" id="pf-stuck"><strong>Hovedkontoen kan ikke kjøpe flere tokens:</strong> den har
+      {{ p.cash | num(3) }}&nbsp;SOL, mindre enn innsatsen på {{ p.stake | num(1) }}&nbsp;SOL, og ingen åpne posisjoner.
+      pump.fun-delen av <a href="/krypto">kryptokontoen</a> er derfor bare SOL nå.</p>{% endif %}
     {% if not scheduler_on %}<p class="hint">Nye data hentes bare når innsamlingsplanen er på. På Railway er den
       på av seg selv.</p>{% endif %}
   </div>

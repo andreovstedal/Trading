@@ -242,3 +242,36 @@ def test_norwegian_formats():
     assert web.fmt_day("2026-09-30") == web.fmt_day(date(2026, 9, 30)) == "30. sep. 2026"
     assert web.fmt_day(None) == "–" and web.fmt_ago(None) == "aldri"
     assert web.fmt_label("low_vol") == "Lav volatilitet"
+
+
+def test_coverage_shows_the_themes_and_the_rebalance_as_if_decided_now_and_writes_nothing(store, make_client):
+    from sqlalchemy import func, select
+    now = seed_universe(store)
+    fetch_id = store.record_fetch("test", FetchedResponse("GET", "https://example.test/", 200, "", b"y",
+                                                          now - timedelta(hours=3)))
+    store.upsert("price_bars", [{"symbol": "SEB.ST", "interval": "1d", "ts": int((now - timedelta(days=d)).timestamp()),
+                                 "ts_utc": now - timedelta(days=d), "close": 150.0 + d % 3} for d in range(1, 11)],
+                 fetch_id=fetch_id)
+
+    def counts():
+        return {t.name: store.scalar(select(func.count()).select_from(t)) for t in store.metadata.sorted_tables}
+
+    reader = {"Authorization": "Bearer s3cret-token"}
+    with make_client(APP_PASSWORD="pw", API_TOKEN="s3cret-token") as client:
+        before = counts()
+        response = client.get("/api/coverage", headers=reader)
+        assert counts() == before  # no recommendation, order, evening or run
+        assert client.post("/api/coverage", headers=reader).status_code == 403
+        assert client.get("/api/coverage", follow_redirects=False).status_code == 303  # behind the login
+        assert client.get("/api/status", headers=reader).json()["coverage"].startswith("/api/coverage")
+
+    assert response.status_code == 200 and response.headers["content-type"] == "application/json"
+    body = response.json()
+    assert body["account"] == "lekepenger-2" and body["ask_only"] is True  # its policy: GRW is not on an ASK
+    assert body["rule"] == {"low_vol_min_coverage": 0.5, "volatility_window_days": 100, "volatility_min_returns": 40}
+    assert {c: v["eligible"] for c, v in body["coverage"].items()} == {"NO": 2, "SE": 3}
+    se = body["coverage"]["SE"]["themes"]["low_vol"]
+    assert not se["counted"] and [(m["symbol"], m["bars"]) for m in se["missing"]] == [
+        ("SEA B", 0), ("SEC", 0), ("SEB", 10)]
+    assert body["orders"] and {o["side"] for o in body["orders"]} == {"buy"} and body["orders"][0]["rank"] == 1
+    assert body["notes"][0].startswith("Temaene i rangeringen: I Norge (2 kvalifiserte aksjer) teller")

@@ -1,11 +1,13 @@
 """The long-term score and the eligibility rules.
 
-The score follows the research report's recommendations: an equal-weighted
+The score takes its themes from the research report: an equal-weighted
 average of four themes with Nordic evidence behind them (12-1 momentum,
 value, quality, low volatility), each a percentile rank within the stock's
 own country, plus small capped overlays for insider trading, buybacks and
-disclosed short interest. Change MODEL_VERSION whenever any rule or weight
-here changes, so the track record keeps versions apart.
+disclosed short interest. Value and quality are measured more simply than the
+report suggests (EBIT/EV, earnings yield and free-cash-flow yield, ranked
+within sector; v4's measures are below). Change MODEL_VERSION whenever any
+rule or weight here changes, so the track record keeps versions apart.
 
 v2 keeps windfalls out of the long-term sleeve. A P/E below 4 usually comes
 from a one-off gain, changes in the value of holdings (investment companies)
@@ -20,12 +22,16 @@ v3 counts a buyback as new only when the notice announces a programme
 already running, which are most buyback notices, so a bank buying back shares
 every week looked like a fresh announcement every week.
 
-v4 follows the published evidence and our own backtests (research/RESULTS-2026-10.md):
+v4 follows the published evidence and our own backtests (research/RESULTS-2026-10.md)
+where they exist. The backtests tested only the price half of the score (B2:
+momentum and low volatility), and it showed no edge after costs: +0.7 % a year
+against the index blend, standard error 2.7 %. Value, quality and the overlays
+are untested priors.
 - Value is sales/price (two thirds) and book/price (one third). Earnings yield
   has earned little in Norwegian large caps since 2009, and dividend yield
   lost money in Norway in 2010-25; earnings already count once, in quality
-  (return on equity = book/price over earnings/price), so a cyclical company at
-  peak earnings no longer scores high on value and quality at once.
+  (return on equity = earnings/price over book/price, E/B), so a cyclical
+  company at peak earnings no longer scores high on value and quality at once.
 - No bonus for buybacks, active or new: the event study found none at 5, 20 or
   250 days. Swedish insider buying gets no bonus either: clusters lost 0.84 %
   a trade over 5 days after costs and trailed the index over 20 days. Selling
@@ -33,6 +39,9 @@ v4 follows the published evidence and our own backtests (research/RESULTS-2026-1
   they were (untested, or not significant either way).
 - At most 3 of the long-term positions from one sector (Yahoo's), so one
   industry cannot fill the portfolio as shipping and oil did in October 2026.
+  This is a risk preference, not a tested rule: B2's exploratory book with the
+  cap did worse than the one without (12.5 % a year against 14.3 %, about 2
+  points less, and a worst fall of -23 % against -18 %).
 """
 
 from __future__ import annotations

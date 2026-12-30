@@ -91,9 +91,15 @@
       <div class="sub">ved siden av · eier {{ held }} av {{ rule.coins | length }} mynter nå</div></div>
     <div><div class="label">🎰 pump.fun-delen</div>
       <div class="mono"><b>{{ a.pumpfun.value | nok }}</b> {{ arrow(a.pumpfun.result_pct) }}{{ a.pumpfun.result_pct | pct(1, True) }}</div>
-      <div class="sub"><a href="/pumpfun">følger hovedkontoen på pump.fun-siden →</a></div></div>
+      <div class="sub">{% if a.pumpfun.stale %}<strong>står stille</strong> · {% endif %}<a href="/pumpfun">følger hovedkontoen på pump.fun-siden →</a></div></div>
   </div>
-  <p class="small muted">Begge kontoene har samme fordeling og samme pump.fun-del, og rebalanseres likt. Forskjellen er
+  {% if a.pumpfun.stale %}
+  <p class="small" id="pump-stale"><strong>pump.fun-delen står stille.</strong> {{ a.pumpfun.stale_reasons | join(" ") }}
+    {%- if a.pumpfun.can_trade is sameas false and a.upcoming.month and a.upcoming.month >= rules.pump_pause_from %}
+    Så lenge kontoen ikke kan handle, får delen ikke påfyll ved månedsskiftet.{% endif %}</p>
+  {% endif %}
+  <p class="small muted">Begge kontoene har samme fordeling og rebalanseres likt, og pump.fun-delen har samme andel i
+    begge og verdsettes med samme indeks. Forskjellen er
     trendregelen: den selger en mynt som faller under snittet for de siste {{ rules.trend_days }} dagene, og venter i
     kroner til den er over igjen. Kjøp og hold er hovedkontoen fordi ingen handelsregel slo det i testen
     (<a href="#hvorfor">hvorfor</a>).</p>
@@ -119,6 +125,7 @@
           <span class="sym">{% if o.part == "pumpfun" %}SOL i lommebok{% else %}${{ o.symbol }} · {{ parts[o.part] }}{% endif %}</span>
         </div>
         {% if o.part == "pumpfun" %}<span class="badge">{{ o.sol | num(2) }} SOL</span>
+          {%- if o.stale %}<span class="chip out" title="{{ o.stale_reasons | join(' ') }}">står stille</span>{% endif %}
         {%- elif ruled.get(o.symbol) == false %}<span class="chip out" title="Trendregelen solgte den da den var under snittet, og kjøper den tilbake ved en senere sjekk (mandag eller den første i måneden) der den er over">solgt</span>{% endif %}
       </header>
       <div class="pnl-row">
@@ -152,7 +159,7 @@
           <td class="num">{{ o.weight | pct(0) }}</td><td class="num">{{ o.share | pct(1) }}</td><td class="num">{{ o.value | nok }}</td>
           <td class="num">{{ kroner(o.price) }}{% if o.part == "pumpfun" %}<div class="ticker">per SOL</div>{% endif %}</td>
           <td class="num">{% if o.part == "pumpfun" %}–{% else %}{{ gap(o.trend) }}{% if o.trend %}<div class="ticker">sluttkurs {{ o.trend.day | day }}</div>{% endif %}{% endif %}</td>
-          <td>{% if o.part == "pumpfun" %}<span class="small">følger pump.fun-kontoen</span>{% elif ruled.get(o.symbol) is none %}–{% elif ruled[o.symbol] %}eier{% else %}<strong>i kroner</strong>{% endif %}</td>
+          <td>{% if o.part == "pumpfun" %}<span class="small">følger pump.fun-kontoen{% if o.stale %}, <strong>står stille</strong>{% endif %}</span>{% elif ruled.get(o.symbol) is none %}–{% elif ruled[o.symbol] %}eier{% else %}<strong>i kroner</strong>{% endif %}</td>
           <td class="num">{% if o.result is not none %}{{ arrow(o.result) }} {{ o.result | num(0, True) }}&nbsp;NOK<div class="ticker">{{ o.result_pct | pct(1, True) }}</div>{% else %}–{% endif %}</td></tr>
         {% endfor %}
       {% endfor %}
@@ -201,11 +208,14 @@
       har falt under snittet, selger den; mynter som er over igjen, kjøper den tilbake. Tabellen viser dens sjekker.</li>
   </ul>
   {% endif %}
+  {% for label, check in held_back %}
+  <p class="small"><strong>{{ label }}, {{ kinds[check.kind] | lower }} {{ check.at | when }}:</strong> {{ check.note }}</p>
+  {% endfor %}
   {% if checks %}
   <div class="table-wrap"><table>
     <thead><tr><th>Tid</th><th>Hva</th><th>Mot {{ rules.trend_days }}-dagerssnittet</th><th class="num">Handler</th><th class="num">Trendregelens verdi</th></tr></thead>
     <tbody>{% for c in checks %}
-      <tr><td class="nowrap">{{ c.at | when }}</td><td>{{ kinds[c.kind] }}</td>
+      <tr><td class="nowrap">{{ c.at | when }}</td><td>{{ kinds[c.kind] }}{% if c.note %}<div class="ticker">pump.fun-delen fikk ikke påfyll</div>{% endif %}</td>
         <td class="small views">{% for symbol, view in c.views.items() %}<span class="nowrap">{{ symbol }} {{ gap(view) }}</span>{{ ", " if not loop.last }}{% endfor %}</td>
         <td class="num">{{ c.trades }}</td><td class="num">{{ c.value | nok }}</td></tr>
     {% endfor %}</tbody>
@@ -227,9 +237,14 @@
       tilbake til sin andel av kontoen, med mindre de allerede er innenfor en femtedel av den. Det holder fordelingen
       uten å betale for små handler. Trengs det mer penger enn det som er ledig, betaler delene som er over sin andel;
       penger til overs går til myntene under sin, så til pump.fun-delen. Kronene til myntene trendregelen har solgt, er en egen del, med
-      myntenes andel som mål.</li>
+      myntenes andel som mål. Fra {{ rules.pump_pause_from | day }} får pump.fun-delen ikke påfyll så lenge kontoen den
+      følger, ikke kan handle (den har mindre enn innsatsen på {{ rules.stake | num(1) }}&nbsp;SOL og ingen åpne
+      posisjoner): da kjøpes ingenting til delen og selges ingenting for å betale for den, og pengene blir der de er.</li>
     <li><strong>pump.fun-delen</strong> er SOL i en lommebok som følger <a href="/pumpfun">hovedkontoen på
-      pump.fun-siden</a> opp og ned, og SOL-kursen. SOL kjøpes på Firi og sendes til lommeboken for
+      pump.fun-siden</a> opp og ned, og SOL-kursen. Begge kontoene verdsetter den med samme indeks, men hver har sin
+      egen SOL i den. Kan hovedkontoen ikke kjøpe flere tokens, eller finner pump.fun-siden ingen nye lanseringer på
+      flere timer, står delen stille: hovedkontoen får ingen nye tokens, og når de åpne posisjonene er solgt, er delen
+      bare SOL. SOL kjøpes på Firi og sendes til lommeboken for
       {{ fees.sol_withdrawal | num(2) }}&nbsp;SOL, så det kjøpes bare når det er høyst
       {{ (fees.withdrawal_share * 100) | num(0) }}&nbsp;% av kjøpet; tilbake er gratis.</li>
     <li><strong>Firis priser</strong> (sjekket 5. oktober 2026): {{ (fees.trade * 100) | num(1) }}&nbsp;% i gebyr per handel.

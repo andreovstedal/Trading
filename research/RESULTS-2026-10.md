@@ -29,6 +29,8 @@ Three backtests were pre-registered on 8 October 2026 and a fourth, B4, on 9 Oct
 
 Only the 150-day rule beat holding anywhere (0.2 points from 2018), and it lost from 2020. Before tax, 200-day minus holding from 2018 is −2.8 ± 16.5 points a year: the data cannot tell them apart, and no rule's gap reaches two standard errors. The trend rules cut the worst fall (200-day −58 % against −81 %) but the 200-day rule cost 7.2 % a year against 1.6 %, and the rules pay tax yearly where holding pays once.
 
+*Added 30 December 2026:* these figures use prices to 7 October 2026, and the first two columns swing with the end date. To 23 December (B5's re-run, `research/b5_shorts/results.md`) holding made 32.3 % a year from July 2018, and the 50-, 150-, 200- and 250-day rules beat it (34.1–36.5 %); the 250-day rule also beat it from November 2020 (41.7 % against 39.6 %). The other two tests still fail for every rule by wide margins, so the decision stands on them.
+
 **B4** (B2's book and 162 months; `research/b4_turnover/`). Checking only in January, April, July and October cut turnover from 300 % to 180 % a year and costs from 3.3 % to 2.0 %; keeping holdings while in the top 36 (wide) cut costs to 2.3 %. Before costs all three earn about the same (18.3, 18.3 and 17.9 %), so the gain is the costs saved. The two rules differ by 0.008 points a year; each is about +1.2 ± 1.0–1.4 points a year over monthly (t 1.1 and 0.85), and the worst fall deepens from −18 % to about −23 %. *Exploratory:* quarterly's result depends on the months: February/May/August/November would have failed the bar, March/June/September/December cleared it.
 
 ## 2. The crypto decision
@@ -68,7 +70,7 @@ Pre-registered reading: no signal's 5-day trade earns money, so the short-term p
 
 **Not done or approximated.**
 - B1: Swedish buyback starts; the account's slot limits. Oslo insider row: all 1,358 title-stated notices plus a weighted random 1,500 of 22,497 others.
-- B2: only the score's price part (value, quality, overlays untested); no tax, price impact or waiting orders; trades a day before the paper account; half-spread estimated.
+- B2: only the score's price part (value, quality, overlays untested); no tax, price impact or waiting orders; trades a day before the paper account; half-spread estimated. *Exploratory, first reported 30 December 2026:* a cap of 3 per Yahoo sector, which model v4 adopted as a risk preference, made the book worse (12.5 % against 14.3 % a year, worst fall −23 % against −18 %; `b2_prices/results.md`).
 - B3: spreads from the account's first days; USD, not NOK (an exploratory NOK run agrees); no market impact; pump.fun untested; five analyst choices, listed in its `results.md`.
 - Repairs after the checks (Yahoo's Oslo ex-dates a day late 2021 to mid-2024, a split-adjusted 5 NOK floor, a frozen series) each move B2's excess by at most 0.6 points.
 

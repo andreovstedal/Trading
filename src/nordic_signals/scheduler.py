@@ -16,8 +16,9 @@ needed. Two background threads:
   * MFN from 21:00: Swedish press releases; then the play-money account's orders for the next opening
     (``advisor.paper``). If tonight's closing prices are not all in, it is tried again an hour later, which in the
     one lane means after the prices and sectors, about 23:15; a failed nightly set is retried first
-  * prices from 21:30: Yahoo end-of-day prices for every share, about 90 minutes; then each share's sector, up to
-    200 a night that were not looked up in the last 30 days
+  * prices from 21:30: Yahoo end-of-day prices for every share, about 90 minutes: 5 days each, or a year for a share
+    whose stored history is too short for the model's volatility (``jobs.history_to_fill``); then each share's
+    sector, up to 200 a night that were not looked up in the last 30 days
 
   These wait while a job started from the web page is running.
 
@@ -290,7 +291,7 @@ JOBS = [
     # prices, and a Swedish buyback start published today.
     Job("lekepenger", "nordic", daily(time(21, 0), done=ran("lekepenger")), _paper),
     Job("prices", "nordic", daily(time(21, 30), done=universe_prices),
-        _source("yahoo", universe=["NO", "SE"], range_="5d")),
+        _source("yahoo", universe=["NO", "SE"], range_="5d", fill_history=True)),
     # After the prices, in the same lane: each share's sector, at most SECTORS_A_NIGHT not looked up this month.
     Job("sektorer", "nordic", daily(time(21, 30), done=ran("yahoo-sektor")),
         _source("yahoo-sektor", universe=["NO", "SE"], limit=SECTORS_A_NIGHT)),

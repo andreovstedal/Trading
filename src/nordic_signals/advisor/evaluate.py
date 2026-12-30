@@ -5,7 +5,11 @@ so once enough trading days have passed each one gets a forward return: 20,
 60, 120 and 250 trading days for the long-term ranking, and 1, 2 and 5 for
 short-term signals, counted on each country's own trading days. Start prices
 are the prices the recommendation saw; end prices are closing prices from
-Nordnet snapshots taken after the close, so returns exclude dividends.
+Nordnet snapshots taken after the close, so returns exclude dividends. Both
+are prices as traded, so a split in between (``advisor.splits``) multiplies
+the end price by its ratio: ``end_price`` is per share held at the start.
+An outcome is stored once and not computed again, so one stored before
+splits were counted (December 2026) keeps its value.
 
 ``track_record`` then answers the questions in the research report: does the
 ranking order stocks (rank IC), do the chosen stocks beat an equal-weighted
@@ -16,21 +20,24 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from statistics import mean, stdev
 from typing import Any
 
 from sqlalchemy import insert, select
 
 from ..collectors.base import NORDIC_TZ
+from ..collectors.yahoo import EXCHANGE_SUFFIX, yahoo_symbol
 from ..store import Store, utcnow
 from .features import trading_day
 from .scoring import percentile_ranks
+from .splits import load_splits, split_factor
 
 LONG_HORIZONS = (20, 60, 120, 250)
 SHORT_HORIZONS = (1, 2, 5)
 MIN_IC_STOCKS = 10
 MARKET_CLOSED = time(18, 0)  # local time; Oslo closes at 16:25 and Stockholm at 17:30
+MARKET_OPENS = time(9, 0)  # local time, both markets: a recommendation made before it saw the close before
 
 
 def evaluate(store: Store) -> int:
@@ -59,8 +66,15 @@ def evaluate(store: Store) -> int:
     ids = {i for _, i in wanted}
     series = _closing_prices(store, ids, min(start.values()))
     inst = store.table("instruments")
-    country = {r["instrument_id"]: r["exchange_country"] for r in store.query(
-        select(inst.c.instrument_id, inst.c.exchange_country).where(inst.c.instrument_id.in_(list(ids))))}
+    listed = store.query(select(inst.c.instrument_id, inst.c.exchange_country, inst.c.symbol)
+                         .where(inst.c.instrument_id.in_(list(ids))))
+    country = {r["instrument_id"]: r["exchange_country"] for r in listed}
+    # The day whose prices each recommendation saw: the one before, if it was made before the markets opened.
+    seen = {r["id"]: start[r["id"]] - timedelta(days=1) if _local(r["created_at"]).time() < MARKET_OPENS
+            else start[r["id"]] for r in recs}
+    splits = load_splits(store, {yahoo_symbol(r["symbol"], r["exchange_country"]): r["instrument_id"]
+                                 for r in listed if r["symbol"] and r["exchange_country"] in EXCHANGE_SUFFIX},
+                         min(seen.values()))
     # Trading days per country: the days on which its stocks traded (Oslo and Stockholm have different holidays).
     calendar_days: dict[str | None, set[date]] = defaultdict(set)
     for instrument_id, prices in series.items():
@@ -83,7 +97,9 @@ def evaluate(store: Store) -> int:
             k = bisect_right(traded, end_date)
             if k == 0:
                 continue
-            end_price = prices[traded[k - 1]]
+            # Per share held at the start: a split since then multiplied the shares.
+            end_price = prices[traded[k - 1]] * split_factor(splits.get(instrument_id, []), seen[rec_id],
+                                                              traded[k - 1])
             rows.append({
                 "recommendation_id": rec_id, "instrument_id": instrument_id, "horizon_days": h,
                 "start_date": start[rec_id], "end_date": end_date, "start_price": start_price,
